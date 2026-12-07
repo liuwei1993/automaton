@@ -1,0 +1,227 @@
+import asyncio
+from datetime import timedelta
+
+from kernel.models import SkillContext
+from kernel.repository import MemoryRepository
+from tests.graphs import CHAIN, PARALLEL_JOIN
+from kernel.worker import MAX_ATTEMPTS, advance_once
+from tests.sample import NOW, INPUT
+
+
+def counting_skills() -> tuple[dict, dict[str, int]]:
+    calls = {"plan_pubmed_query": 0, "search_pubmed": 0, "draft_section": 0}
+
+    async def plan(ctx: SkillContext) -> dict:
+        calls["plan_pubmed_query"] += 1
+        return {"query": "asthma AND child"}
+
+    async def search(ctx: SkillContext) -> dict:
+        calls["search_pubmed"] += 1
+        assert ctx.ports["query_ref"]["query"] == "asthma AND child"
+        return {"articles": [{"pmid": "1", "title": "t", "abstract": "a", "year": "2024"}]}
+
+    async def draft(ctx: SkillContext) -> dict:
+        calls["draft_section"] += 1
+        return {"markdown": "正文"}
+
+    skills = {
+        "plan_pubmed_query": plan,
+        "search_pubmed": search,
+        "draft_section": draft,
+    }
+    return skills, calls
+
+
+async def test_advances_in_template_order() -> None:
+    repo = MemoryRepository()
+    skills, calls = counting_skills()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    outputs: list[str] = []
+    for _ in range(3):
+        done = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+        assert done is not None
+        outputs = list(done.outputs)
+    assert outputs == ["plan_query", "search_pubmed", "draft"]
+    assert calls == {"plan_pubmed_query": 1, "search_pubmed": 1, "draft_section": 1}
+    final = await repo.get_run("run-1")
+    assert final.status == "succeeded"
+    assert final.state.ports["query_ref"]
+    assert final.state.ports["articles_ref"]
+    assert final.state.ports["draft_ref"]
+    assert await repo.get_artifact(final.state.ports["draft_ref"]) == {"markdown": "正文"}
+
+
+async def test_restart_does_not_repeat_succeeded_skill() -> None:
+    repo = MemoryRepository()
+    skills, calls = counting_skills()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    first = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    assert first is not None
+    assert calls["plan_pubmed_query"] == 1
+    await advance_once(repo, CHAIN, skills, "worker-b", NOW)
+    await advance_once(repo, CHAIN, skills, "worker-b", NOW)
+    assert calls["plan_pubmed_query"] == 1
+    assert (await repo.get_run("run-1")).status == "succeeded"
+
+
+async def test_crash_before_checkpoint_reruns_the_whole_node() -> None:
+    repo = MemoryRepository()
+    calls = {"n": 0}
+
+    async def flaky(ctx: SkillContext) -> dict:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("worker killed")
+        return {"query": "asthma"}
+
+    skills = {
+        "plan_pubmed_query": flaky,
+        "search_pubmed": flaky,
+        "draft_section": flaky,
+    }
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    failed = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    assert failed is not None
+    assert failed.status == "retry_scheduled"
+    assert calls["n"] == 1
+    later = NOW + timedelta(seconds=1)
+    second = await advance_once(repo, CHAIN, skills, "worker-b", later)
+    assert second is not None
+    assert second.current_node == "search_pubmed"
+    assert calls["n"] == 2
+    assert second.attempts["plan_query"] == 2
+
+
+async def test_third_failure_marks_run_failed() -> None:
+    repo = MemoryRepository()
+    calls = {"n": 0}
+
+    async def always_down(ctx: SkillContext) -> dict:
+        calls["n"] += 1
+        raise RuntimeError("down")
+
+    skills = {
+        "plan_pubmed_query": always_down,
+        "search_pubmed": always_down,
+        "draft_section": always_down,
+    }
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    moment = NOW
+    for _ in range(MAX_ATTEMPTS):
+        stepped = await advance_once(repo, CHAIN, skills, "worker-a", moment)
+        assert stepped is not None
+        moment = stepped.next_run_at
+    final = await repo.get_run("run-1")
+    assert final.status == "failed"
+    assert calls["n"] == MAX_ATTEMPTS
+    assert await advance_once(repo, CHAIN, skills, "worker-a", moment) is None
+
+
+async def test_completed_run_is_marked_succeeded_and_not_reclaimed() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    stored = repo._runs["run-1"]
+    for node in CHAIN.nodes:
+        stored.outputs[node.node_id] = f"ref-{node.node_id}"
+
+    done = await advance_once(repo, CHAIN, {}, "worker-a", NOW)
+
+    assert done is not None
+    assert done.status == "succeeded"
+    assert done.worker_id is None
+    assert done.heartbeat_at is None
+    assert await advance_once(repo, CHAIN, {}, "worker-b", NOW) is None
+
+
+async def test_missing_skill_fails_without_calling_others() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+    calls: list[str] = []
+
+    async def right(ctx: SkillContext) -> dict:
+        calls.append("right")
+        return {"side": "right"}
+
+    failed = await advance_once(repo, PARALLEL_JOIN, {"right": right}, "worker-a", NOW)
+
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.last_error == "缺少技能 left"
+    assert calls == []
+
+
+async def test_heartbeat_failure_still_persists_the_skill_result(monkeypatch) -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+
+    async def instant(_seconds: float) -> None:
+        return None
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("heartbeat down")
+
+    monkeypatch.setattr("kernel.worker.asyncio.sleep", instant)
+    repo.heartbeat = boom  # type: ignore[method-assign]
+
+    async def plan(ctx: SkillContext) -> dict:
+        return {"query": "asthma"}
+
+    done = await advance_once(
+        repo,
+        CHAIN,
+        {
+            "plan_pubmed_query": plan,
+            "search_pubmed": plan,
+            "draft_section": plan,
+        },
+        "worker-a",
+        NOW,
+    )
+
+    assert done is not None
+    assert done.status == "pending"
+    assert done.outputs["plan_query"]
+    stored = await repo.get_artifact(done.outputs["plan_query"])
+    assert stored == {"query": "asthma"}
+
+
+async def test_transaction_flag_stays_on_the_task() -> None:
+    repo = MemoryRepository()
+    seen: dict[str, bool] = {}
+
+    async def hold() -> None:
+        repo._enter_tx()
+        await asyncio.sleep(0)
+        seen["hold"] = repo.in_transaction
+        repo._exit_tx()
+
+    async def other() -> None:
+        await asyncio.sleep(0)
+        seen["other"] = repo.in_transaction
+
+    await asyncio.gather(hold(), other())
+    assert seen == {"hold": True, "other": False}
+
+
+async def test_two_runs_advance_together() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    await repo.create_run("run-2", CHAIN, INPUT, NOW)
+
+    async def plan(ctx: SkillContext) -> dict:
+        await asyncio.sleep(0)
+        return {"query": "asthma"}
+
+    skills = {
+        "plan_pubmed_query": plan,
+        "search_pubmed": plan,
+        "draft_section": plan,
+    }
+    first, second = await asyncio.gather(
+        advance_once(repo, CHAIN, skills, "worker-a", NOW),
+        advance_once(repo, CHAIN, skills, "worker-b", NOW),
+    )
+    assert first is not None and second is not None
+    assert {first.run_id, second.run_id} == {"run-1", "run-2"}
+    assert first.outputs["plan_query"]
+    assert second.outputs["plan_query"]

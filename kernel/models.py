@@ -1,0 +1,65 @@
+"""控制面记录。不包含著作字段。"""
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+RunStatus = Literal[
+    "pending",
+    "running",
+    "retry_scheduled",
+    "succeeded",
+    "failed",
+    "waiting_human",
+]
+ApprovalOutcome = Literal["allowed", "rejected"]
+
+
+class RunState(BaseModel):
+    input_payload: dict[str, Any] = Field(default_factory=dict)
+    ports: dict[str, str] = Field(default_factory=dict)
+
+
+class SkillContext(BaseModel):
+    input_payload: dict[str, Any] = Field(default_factory=dict)
+    ports: dict[str, Any] = Field(default_factory=dict)
+
+
+class RewindRevision(BaseModel):
+    at: datetime
+    kept_nodes: list[str]
+    discarded_outputs: dict[str, str]
+
+
+class Approval(BaseModel):
+    at: datetime
+    node_id: str
+    outcome: ApprovalOutcome
+
+
+class RunRecord(BaseModel):
+    run_id: str
+    template_id: str
+    template_version: str
+    status: RunStatus
+    current_node: str
+    state: RunState
+    version: int
+    worker_id: str | None = None
+    outputs: dict[str, str] = Field(default_factory=dict)
+    attempts: dict[str, int] = Field(default_factory=dict)
+    revisions: list[RewindRevision] = Field(default_factory=list)
+    approvals: list[Approval] = Field(default_factory=list)
+    next_run_at: datetime
+    heartbeat_at: datetime | None = None
+    last_error: str | None = None
+
+
+def input_payload_of(value: object) -> dict[str, Any]:
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, dict):
+        return dict(value)
+    raise TypeError("输入必须是字典或 Pydantic 模型")
