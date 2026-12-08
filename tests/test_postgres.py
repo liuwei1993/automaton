@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 
-from kernel.models import SkillContext
+from kernel.models import OperatorContext
 from kernel.postgres import PostgresRepository
 from tests.graphs import CHAIN
 from kernel.worker import advance_once
@@ -15,24 +15,24 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-async def test_postgres_restart_skips_succeeded_skill() -> None:
+async def test_postgres_restart_skips_succeeded_operator() -> None:
     repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
     await repo.connect()
     await repo.ensure_schema()
     calls = {"plan_pubmed_query": 0}
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         calls["plan_pubmed_query"] += 1
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         assert ctx.ports["query_ref"]["query"] == "asthma"
         return {"articles": []}
 
-    async def draft(ctx: SkillContext) -> dict:
+    async def draft(ctx: OperatorContext) -> dict:
         return {"markdown": "正文"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "draft_section": draft,
@@ -40,12 +40,12 @@ async def test_postgres_restart_skips_succeeded_skill() -> None:
     try:
         await repo.delete_run("run-pg")
         await repo.create_run("run-pg", CHAIN, INPUT, NOW)
-        first = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+        first = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
         assert first is not None
         assert calls["plan_pubmed_query"] == 1
         await repo.expire_lease("run-pg", NOW - timedelta(seconds=31))
-        await advance_once(repo, CHAIN, skills, "worker-b", NOW)
-        await advance_once(repo, CHAIN, skills, "worker-b", NOW)
+        await advance_once(repo, CHAIN, operators, "worker-b", NOW)
+        await advance_once(repo, CHAIN, operators, "worker-b", NOW)
         final = await repo.get_run("run-pg")
         assert final.status == "succeeded"
         assert calls["plan_pubmed_query"] == 1

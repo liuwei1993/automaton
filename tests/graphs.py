@@ -7,16 +7,16 @@ CHAIN = Template(
     version="0.1.0",
     entry="plan_query",
     nodes=[
-        NodeSpec(node_id="plan_query", skill="plan_pubmed_query", output_field="query_ref"),
+        NodeSpec(node_id="plan_query", operator="plan_pubmed_query", output_field="query_ref"),
         NodeSpec(
             node_id="search_pubmed",
-            skill="search_pubmed",
+            operator="search_pubmed",
             output_field="articles_ref",
             dependencies=["plan_query"],
         ),
         NodeSpec(
             node_id="draft",
-            skill="draft_section",
+            operator="draft_section",
             output_field="draft_ref",
             dependencies=["search_pubmed"],
         ),
@@ -28,10 +28,10 @@ GATE = Template(
     version="0.2.0",
     entry="plan_query",
     nodes=[
-        NodeSpec(node_id="plan_query", skill="plan_pubmed_query", output_field="query_ref"),
+        NodeSpec(node_id="plan_query", operator="plan_pubmed_query", output_field="query_ref"),
         NodeSpec(
             node_id="search_pubmed",
-            skill="search_pubmed",
+            operator="search_pubmed",
             output_field="articles_ref",
             dependencies=["plan_query"],
         ),
@@ -43,7 +43,7 @@ GATE = Template(
         ),
         NodeSpec(
             node_id="draft",
-            skill="draft_section",
+            operator="draft_section",
             output_field="draft_ref",
             dependencies=["review"],
         ),
@@ -55,11 +55,11 @@ PARALLEL_JOIN = Template(
     version="0.1.0",
     entry="left",
     nodes=[
-        NodeSpec(node_id="left", skill="left", output_field="left_ref"),
-        NodeSpec(node_id="right", skill="right", output_field="right_ref"),
+        NodeSpec(node_id="left", operator="left", output_field="left_ref"),
+        NodeSpec(node_id="right", operator="right", output_field="right_ref"),
         NodeSpec(
             node_id="join",
-            skill="join",
+            operator="join",
             output_field="join_ref",
             dependencies=["left", "right"],
         ),

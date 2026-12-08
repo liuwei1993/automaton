@@ -1,44 +1,44 @@
 import asyncio
 from datetime import timedelta
 
-from kernel.models import SkillContext
+from kernel.models import OperatorContext
 from kernel.repository import MemoryRepository
 from tests.graphs import CHAIN, PARALLEL_JOIN
 from kernel.worker import MAX_ATTEMPTS, advance_once
 from tests.sample import NOW, INPUT
 
 
-def counting_skills() -> tuple[dict, dict[str, int]]:
+def counting_operators() -> tuple[dict, dict[str, int]]:
     calls = {"plan_pubmed_query": 0, "search_pubmed": 0, "draft_section": 0}
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         calls["plan_pubmed_query"] += 1
         return {"query": "asthma AND child"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         calls["search_pubmed"] += 1
         assert ctx.ports["query_ref"]["query"] == "asthma AND child"
         return {"articles": [{"pmid": "1", "title": "t", "abstract": "a", "year": "2024"}]}
 
-    async def draft(ctx: SkillContext) -> dict:
+    async def draft(ctx: OperatorContext) -> dict:
         calls["draft_section"] += 1
         return {"markdown": "正文"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "draft_section": draft,
     }
-    return skills, calls
+    return operators, calls
 
 
 async def test_advances_in_template_order() -> None:
     repo = MemoryRepository()
-    skills, calls = counting_skills()
+    operators, calls = counting_operators()
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
     outputs: list[str] = []
     for _ in range(3):
-        done = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+        done = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
         assert done is not None
         outputs = list(done.outputs)
     assert outputs == ["plan_query", "search_pubmed", "draft"]
@@ -51,15 +51,15 @@ async def test_advances_in_template_order() -> None:
     assert await repo.get_artifact(final.state.ports["draft_ref"]) == {"markdown": "正文"}
 
 
-async def test_restart_does_not_repeat_succeeded_skill() -> None:
+async def test_restart_does_not_repeat_succeeded_operator() -> None:
     repo = MemoryRepository()
-    skills, calls = counting_skills()
+    operators, calls = counting_operators()
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    first = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    first = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     assert first is not None
     assert calls["plan_pubmed_query"] == 1
-    await advance_once(repo, CHAIN, skills, "worker-b", NOW)
-    await advance_once(repo, CHAIN, skills, "worker-b", NOW)
+    await advance_once(repo, CHAIN, operators, "worker-b", NOW)
+    await advance_once(repo, CHAIN, operators, "worker-b", NOW)
     assert calls["plan_pubmed_query"] == 1
     assert (await repo.get_run("run-1")).status == "succeeded"
 
@@ -68,24 +68,24 @@ async def test_crash_before_checkpoint_reruns_the_whole_node() -> None:
     repo = MemoryRepository()
     calls = {"n": 0}
 
-    async def flaky(ctx: SkillContext) -> dict:
+    async def flaky(ctx: OperatorContext) -> dict:
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("worker killed")
         return {"query": "asthma"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": flaky,
         "search_pubmed": flaky,
         "draft_section": flaky,
     }
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    failed = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    failed = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     assert failed is not None
     assert failed.status == "retry_scheduled"
     assert calls["n"] == 1
     later = NOW + timedelta(seconds=1)
-    second = await advance_once(repo, CHAIN, skills, "worker-b", later)
+    second = await advance_once(repo, CHAIN, operators, "worker-b", later)
     assert second is not None
     assert second.current_node == "search_pubmed"
     assert calls["n"] == 2
@@ -96,11 +96,11 @@ async def test_third_failure_marks_run_failed() -> None:
     repo = MemoryRepository()
     calls = {"n": 0}
 
-    async def always_down(ctx: SkillContext) -> dict:
+    async def always_down(ctx: OperatorContext) -> dict:
         calls["n"] += 1
         raise RuntimeError("down")
 
-    skills = {
+    operators = {
         "plan_pubmed_query": always_down,
         "search_pubmed": always_down,
         "draft_section": always_down,
@@ -108,13 +108,13 @@ async def test_third_failure_marks_run_failed() -> None:
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
     moment = NOW
     for _ in range(MAX_ATTEMPTS):
-        stepped = await advance_once(repo, CHAIN, skills, "worker-a", moment)
+        stepped = await advance_once(repo, CHAIN, operators, "worker-a", moment)
         assert stepped is not None
         moment = stepped.next_run_at
     final = await repo.get_run("run-1")
     assert final.status == "failed"
     assert calls["n"] == MAX_ATTEMPTS
-    assert await advance_once(repo, CHAIN, skills, "worker-a", moment) is None
+    assert await advance_once(repo, CHAIN, operators, "worker-a", moment) is None
 
 
 async def test_completed_run_is_marked_succeeded_and_not_reclaimed() -> None:
@@ -133,12 +133,12 @@ async def test_completed_run_is_marked_succeeded_and_not_reclaimed() -> None:
     assert await advance_once(repo, CHAIN, {}, "worker-b", NOW) is None
 
 
-async def test_missing_skill_fails_without_calling_others() -> None:
+async def test_missing_operator_fails_without_calling_others() -> None:
     repo = MemoryRepository()
     await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
     calls: list[str] = []
 
-    async def right(ctx: SkillContext) -> dict:
+    async def right(ctx: OperatorContext) -> dict:
         calls.append("right")
         return {"side": "right"}
 
@@ -146,11 +146,11 @@ async def test_missing_skill_fails_without_calling_others() -> None:
 
     assert failed is not None
     assert failed.status == "failed"
-    assert failed.last_error == "缺少技能 left"
+    assert failed.last_error == "缺少算子 left"
     assert calls == []
 
 
-async def test_heartbeat_failure_still_persists_the_skill_result(monkeypatch) -> None:
+async def test_heartbeat_failure_still_persists_the_operator_result(monkeypatch) -> None:
     repo = MemoryRepository()
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
 
@@ -163,7 +163,7 @@ async def test_heartbeat_failure_still_persists_the_skill_result(monkeypatch) ->
     monkeypatch.setattr("kernel.worker.asyncio.sleep", instant)
     repo.heartbeat = boom  # type: ignore[method-assign]
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         return {"query": "asthma"}
 
     done = await advance_once(
@@ -208,18 +208,18 @@ async def test_two_runs_advance_together() -> None:
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
     await repo.create_run("run-2", CHAIN, INPUT, NOW)
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         await asyncio.sleep(0)
         return {"query": "asthma"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": plan,
         "draft_section": plan,
     }
     first, second = await asyncio.gather(
-        advance_once(repo, CHAIN, skills, "worker-a", NOW),
-        advance_once(repo, CHAIN, skills, "worker-b", NOW),
+        advance_once(repo, CHAIN, operators, "worker-a", NOW),
+        advance_once(repo, CHAIN, operators, "worker-b", NOW),
     )
     assert first is not None and second is not None
     assert {first.run_id, second.run_id} == {"run-1", "run-2"}

@@ -3,7 +3,7 @@ from datetime import timedelta
 import pytest
 
 from kernel.errors import HumanInterventionRequired
-from kernel.models import SkillContext
+from kernel.models import OperatorContext
 from kernel.repository import MemoryRepository
 from kernel.template import NodeSpec, Template
 from tests.graphs import CHAIN, PARALLEL_JOIN
@@ -11,12 +11,12 @@ from kernel.worker import advance_once
 from tests.sample import NOW, INPUT
 
 
-def _parallel_skills(calls: dict[str, int], *, fail_right: bool = False, hitl_right: bool = False) -> dict:
-    async def left(ctx: SkillContext) -> dict:
+def _parallel_operators(calls: dict[str, int], *, fail_right: bool = False, hitl_right: bool = False) -> dict:
+    async def left(ctx: OperatorContext) -> dict:
         calls["left"] += 1
         return {"side": "left"}
 
-    async def right(ctx: SkillContext) -> dict:
+    async def right(ctx: OperatorContext) -> dict:
         calls["right"] += 1
         if hitl_right and calls["right"] == 1:
             raise HumanInterventionRequired("请确认右侧")
@@ -24,7 +24,7 @@ def _parallel_skills(calls: dict[str, int], *, fail_right: bool = False, hitl_ri
             raise RuntimeError("right down")
         return {"side": "right"}
 
-    async def join(ctx: SkillContext) -> dict:
+    async def join(ctx: OperatorContext) -> dict:
         calls["join"] += 1
         return {"joined": True}
 
@@ -35,30 +35,30 @@ async def test_parallel_roots_then_join_once() -> None:
     repo = MemoryRepository()
     calls = {"left": 0, "right": 0, "join": 0}
     await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
-    first = await advance_once(repo, PARALLEL_JOIN, _parallel_skills(calls), "worker-a", NOW)
+    first = await advance_once(repo, PARALLEL_JOIN, _parallel_operators(calls), "worker-a", NOW)
     assert first is not None
     assert set(first.outputs) == {"left", "right"}
     assert calls == {"left": 1, "right": 1, "join": 0}
-    second = await advance_once(repo, PARALLEL_JOIN, _parallel_skills(calls), "worker-a", NOW)
+    second = await advance_once(repo, PARALLEL_JOIN, _parallel_operators(calls), "worker-a", NOW)
     assert second is not None
     assert second.status == "succeeded"
     assert calls["join"] == 1
-    assert await advance_once(repo, PARALLEL_JOIN, _parallel_skills(calls), "worker-a", NOW) is None
+    assert await advance_once(repo, PARALLEL_JOIN, _parallel_operators(calls), "worker-a", NOW) is None
     assert calls == {"left": 1, "right": 1, "join": 1}
 
 
 async def test_failed_parallel_node_does_not_rerun_sibling() -> None:
     repo = MemoryRepository()
     calls = {"left": 0, "right": 0, "join": 0}
-    skills = _parallel_skills(calls, fail_right=True)
+    operators = _parallel_operators(calls, fail_right=True)
     await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
-    first = await advance_once(repo, PARALLEL_JOIN, skills, "worker-a", NOW)
+    first = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW)
     assert first is not None
     assert first.status == "retry_scheduled"
     assert "left" in first.outputs
     assert "right" not in first.outputs
     later = NOW + timedelta(seconds=1)
-    second = await advance_once(repo, PARALLEL_JOIN, skills, "worker-a", later)
+    second = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", later)
     assert second is not None
     assert set(second.outputs) == {"left", "right"}
     assert calls["left"] == 1
@@ -70,26 +70,26 @@ async def test_hitl_suspends_until_resume() -> None:
     repo = MemoryRepository()
     calls = {"n": 0}
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         calls["n"] += 1
         if calls["n"] == 1:
             raise HumanInterventionRequired("请确认检索式")
         return {"query": "asthma"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": plan,
         "draft_section": plan,
     }
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    waiting = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    waiting = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     assert waiting is not None
     assert waiting.status == "waiting_human"
     assert waiting.current_node == "plan_query"
     assert "plan_query" not in waiting.attempts
-    assert await advance_once(repo, CHAIN, skills, "worker-b", NOW) is None
+    assert await advance_once(repo, CHAIN, operators, "worker-b", NOW) is None
     await repo.resume("run-1", NOW)
-    continued = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    continued = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     assert continued is not None
     assert "plan_query" in continued.outputs
     assert calls["n"] == 2
@@ -98,17 +98,17 @@ async def test_hitl_suspends_until_resume() -> None:
 async def test_hitl_keeps_successful_sibling() -> None:
     repo = MemoryRepository()
     calls = {"left": 0, "right": 0, "join": 0}
-    skills = _parallel_skills(calls, hitl_right=True)
+    operators = _parallel_operators(calls, hitl_right=True)
     await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
-    waiting = await advance_once(repo, PARALLEL_JOIN, skills, "worker-a", NOW)
+    waiting = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW)
     assert waiting is not None
     assert waiting.status == "waiting_human"
     assert waiting.current_node == "right"
     assert "left" in waiting.outputs
     assert "right" not in waiting.attempts
-    assert await advance_once(repo, PARALLEL_JOIN, skills, "worker-b", NOW) is None
+    assert await advance_once(repo, PARALLEL_JOIN, operators, "worker-b", NOW) is None
     await repo.resume("run-1", NOW)
-    continued = await advance_once(repo, PARALLEL_JOIN, skills, "worker-a", NOW)
+    continued = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW)
     assert continued is not None
     assert set(continued.outputs) == {"left", "right"}
     assert calls["left"] == 1
@@ -124,15 +124,15 @@ async def test_missing_dependency_fails_the_run() -> None:
         nodes=[
             NodeSpec(
                 node_id="only",
-                skill="only",
+                operator="only",
                 output_field="query_ref",
                 dependencies=["missing"],
             )
         ],
     )
 
-    async def only(ctx: SkillContext) -> dict:
-        raise AssertionError("依赖不满足时不应调用技能")
+    async def only(ctx: OperatorContext) -> dict:
+        raise AssertionError("依赖不满足时不应调用算子")
 
     await repo.create_run("run-1", broken, INPUT, NOW)
     failed = await advance_once(repo, broken, {"only": only}, "worker-a", NOW)
@@ -145,25 +145,25 @@ async def test_rewind_drops_downstream_without_rerunning_prefix() -> None:
     repo = MemoryRepository()
     calls = {"plan_pubmed_query": 0, "search_pubmed": 0}
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         calls["plan_pubmed_query"] += 1
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         calls["search_pubmed"] += 1
         return {"articles": []}
 
-    async def draft(ctx: SkillContext) -> dict:
+    async def draft(ctx: OperatorContext) -> dict:
         return {"markdown": "正文"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "draft_section": draft,
     }
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    await advance_once(repo, CHAIN, skills, "worker-a", NOW)
-    searched = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    await advance_once(repo, CHAIN, operators, "worker-a", NOW)
+    searched = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     assert searched is not None
     discarded_ref = searched.outputs["search_pubmed"]
     rewound = await repo.rewind("run-1", CHAIN, ["plan_query"], NOW)
@@ -174,7 +174,7 @@ async def test_rewind_drops_downstream_without_rerunning_prefix() -> None:
     assert rewound.revisions[0].kept_nodes == ["plan_query"]
     assert rewound.revisions[0].discarded_outputs["search_pubmed"] == discarded_ref
     assert await repo.get_artifact(discarded_ref) == {"articles": []}
-    again = await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    again = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     assert again is not None
     assert calls["plan_pubmed_query"] == 1
     assert calls["search_pubmed"] == 2
@@ -184,23 +184,23 @@ async def test_rewind_drops_downstream_without_rerunning_prefix() -> None:
 async def test_rewind_rejects_a_set_that_skips_dependencies() -> None:
     repo = MemoryRepository()
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         return {"articles": []}
 
-    async def draft(ctx: SkillContext) -> dict:
+    async def draft(ctx: OperatorContext) -> dict:
         return {"markdown": "正文"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "draft_section": draft,
     }
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
     for _ in range(3):
-        await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+        await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     with pytest.raises(ValueError, match="依赖闭包"):
         await repo.rewind("run-1", CHAIN, ["draft"], NOW)
     with pytest.raises(ValueError, match="依赖闭包"):
@@ -213,22 +213,22 @@ def _review_template() -> Template:
         version="0.1.0",
         entry="plan_query",
         nodes=[
-            NodeSpec(node_id="plan_query", skill="plan_pubmed_query", output_field="query_ref"),
+            NodeSpec(node_id="plan_query", operator="plan_pubmed_query", output_field="query_ref"),
             NodeSpec(
                 node_id="search_pubmed",
-                skill="search_pubmed",
+                operator="search_pubmed",
                 output_field="articles_ref",
                 dependencies=["plan_query"],
             ),
             NodeSpec(
                 node_id="review_gate",
-                skill="review_gate",
+                operator="review_gate",
                 output_field="draft_ref",
                 dependencies=["plan_query"],
             ),
             NodeSpec(
                 node_id="draft",
-                skill="draft_section",
+                operator="draft_section",
                 output_field="draft_ref",
                 dependencies=["search_pubmed", "review_gate"],
             ),
@@ -241,42 +241,42 @@ async def test_hitl_keeps_sibling_failure_attempt() -> None:
     calls = {"search": 0, "review": 0}
     template = _review_template()
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         calls["search"] += 1
         if calls["search"] == 1:
             raise RuntimeError("pubmed timeout")
         return {"articles": ["1"]}
 
-    async def review(ctx: SkillContext) -> dict:
+    async def review(ctx: OperatorContext) -> dict:
         calls["review"] += 1
         if calls["review"] == 1:
             raise HumanInterventionRequired("请确认检索式")
         return {"approved": True}
 
-    async def draft(ctx: SkillContext) -> dict:
+    async def draft(ctx: OperatorContext) -> dict:
         return {"markdown": "正文"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "review_gate": review,
         "draft_section": draft,
     }
     await repo.create_run("run-1", template, INPUT, NOW)
-    await advance_once(repo, template, skills, "worker-a", NOW)
-    waiting = await advance_once(repo, template, skills, "worker-a", NOW)
+    await advance_once(repo, template, operators, "worker-a", NOW)
+    waiting = await advance_once(repo, template, operators, "worker-a", NOW)
     assert waiting is not None
     assert waiting.status == "waiting_human"
     assert waiting.current_node == "review_gate"
     assert waiting.attempts["search_pubmed"] == 1
     assert "review_gate" not in waiting.attempts
     assert "plan_query" in waiting.outputs
-    assert await advance_once(repo, template, skills, "worker-b", NOW) is None
+    assert await advance_once(repo, template, operators, "worker-b", NOW) is None
     await repo.resume("run-1", NOW)
-    continued = await advance_once(repo, template, skills, "worker-a", NOW)
+    continued = await advance_once(repo, template, operators, "worker-a", NOW)
     assert continued is not None
     assert set(continued.outputs) == {"plan_query", "search_pubmed", "review_gate"}
     assert calls == {"search": 2, "review": 2}
@@ -286,27 +286,27 @@ async def test_exhausted_sibling_is_not_hidden_by_hitl() -> None:
     repo = MemoryRepository()
     template = _review_template()
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         raise RuntimeError("pubmed down")
 
-    async def review(ctx: SkillContext) -> dict:
+    async def review(ctx: OperatorContext) -> dict:
         raise HumanInterventionRequired("请确认检索式")
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "review_gate": review,
         "draft_section": plan,
     }
     await repo.create_run("run-1", template, INPUT, NOW)
-    await advance_once(repo, template, skills, "worker-a", NOW)
+    await advance_once(repo, template, operators, "worker-a", NOW)
     moment = NOW
     final = None
     for _ in range(6):
-        final = await advance_once(repo, template, skills, "worker-a", moment)
+        final = await advance_once(repo, template, operators, "worker-a", moment)
         assert final is not None
         if final.status == "failed":
             break
@@ -324,19 +324,19 @@ async def test_rewind_restores_shared_output_port() -> None:
     repo = MemoryRepository()
     template = _review_template()
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         return {"articles": ["1"]}
 
-    async def review(ctx: SkillContext) -> dict:
+    async def review(ctx: OperatorContext) -> dict:
         return {"approved": True}
 
-    async def draft(ctx: SkillContext) -> dict:
+    async def draft(ctx: OperatorContext) -> dict:
         return {"markdown": "正文"}
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "review_gate": review,
@@ -344,7 +344,7 @@ async def test_rewind_restores_shared_output_port() -> None:
     }
     await repo.create_run("run-1", template, INPUT, NOW)
     for _ in range(3):
-        await advance_once(repo, template, skills, "worker-a", NOW)
+        await advance_once(repo, template, operators, "worker-a", NOW)
     done = await repo.get_run("run-1")
     approval = done.outputs["review_gate"]
     prose = done.outputs["draft"]
@@ -377,24 +377,24 @@ async def test_open_batch_is_not_claimable_before_suspend() -> None:
     repo = LeaseSpy()
     template = _review_template()
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         raise RuntimeError("pubmed timeout")
 
-    async def review(ctx: SkillContext) -> dict:
+    async def review(ctx: OperatorContext) -> dict:
         raise HumanInterventionRequired("请确认检索式")
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "review_gate": review,
         "draft_section": plan,
     }
     await repo.create_run("run-1", template, INPUT, NOW)
-    await advance_once(repo, template, skills, "worker-a", NOW)
-    waiting = await advance_once(repo, template, skills, "worker-a", NOW)
+    await advance_once(repo, template, operators, "worker-a", NOW)
+    waiting = await advance_once(repo, template, operators, "worker-a", NOW)
     assert waiting is not None
     assert waiting.status == "waiting_human"
     assert repo.stolen == [False]
@@ -404,30 +404,30 @@ async def test_open_batch_is_not_claimable_before_suspend() -> None:
 async def test_rewind_gives_discarded_node_a_fresh_attempt_budget() -> None:
     repo = MemoryRepository()
 
-    async def plan(ctx: SkillContext) -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
         return {"query": "asthma"}
 
-    async def search(ctx: SkillContext) -> dict:
+    async def search(ctx: OperatorContext) -> dict:
         raise RuntimeError("down")
 
-    skills = {
+    operators = {
         "plan_pubmed_query": plan,
         "search_pubmed": search,
         "draft_section": plan,
     }
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    await advance_once(repo, CHAIN, skills, "worker-a", NOW)
+    await advance_once(repo, CHAIN, operators, "worker-a", NOW)
     moment = NOW
     for _ in range(2):
         moment = moment + timedelta(seconds=1)
-        failed = await advance_once(repo, CHAIN, skills, "worker-a", moment)
+        failed = await advance_once(repo, CHAIN, operators, "worker-a", moment)
         assert failed is not None
         assert failed.status == "retry_scheduled"
     assert failed.attempts["search_pubmed"] == 2
     rewound = await repo.rewind("run-1", CHAIN, ["plan_query"], moment)
     assert set(rewound.attempts) == {"plan_query"}
     moment = moment + timedelta(seconds=1)
-    again = await advance_once(repo, CHAIN, skills, "worker-a", moment)
+    again = await advance_once(repo, CHAIN, operators, "worker-a", moment)
     assert again is not None
     assert again.status == "retry_scheduled"
     assert again.attempts["search_pubmed"] == 1
@@ -440,16 +440,16 @@ async def test_cycle_fails_before_running_a_ready_node() -> None:
         version="0.1.0",
         entry="free",
         nodes=[
-            NodeSpec(node_id="free", skill="free", output_field="query_ref"),
+            NodeSpec(node_id="free", operator="free", output_field="query_ref"),
             NodeSpec(
                 node_id="left",
-                skill="left",
+                operator="left",
                 output_field="articles_ref",
                 dependencies=["right"],
             ),
             NodeSpec(
                 node_id="right",
-                skill="right",
+                operator="right",
                 output_field="draft_ref",
                 dependencies=["left"],
             ),
@@ -457,7 +457,7 @@ async def test_cycle_fails_before_running_a_ready_node() -> None:
     )
     called = {"n": 0}
 
-    async def free(ctx: SkillContext) -> dict:
+    async def free(ctx: OperatorContext) -> dict:
         called["n"] += 1
         return {"query": "x"}
 
@@ -477,8 +477,8 @@ async def test_rewind_points_at_a_ready_node() -> None:
         version="0.1.0",
         entry="second",
         nodes=[
-            NodeSpec(node_id="first", skill="first", output_field="query_ref"),
-            NodeSpec(node_id="second", skill="second", output_field="articles_ref"),
+            NodeSpec(node_id="first", operator="first", output_field="query_ref"),
+            NodeSpec(node_id="second", operator="second", output_field="articles_ref"),
         ],
     )
     await repo.create_run("run-1", template, INPUT, NOW)

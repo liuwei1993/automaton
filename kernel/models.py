@@ -22,7 +22,7 @@ class RunState(BaseModel):
     ports: dict[str, str] = Field(default_factory=dict)
 
 
-class SkillContext(BaseModel):
+class OperatorContext(BaseModel):
     input_payload: dict[str, Any] = Field(default_factory=dict)
     ports: dict[str, Any] = Field(default_factory=dict)
 

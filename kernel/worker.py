@@ -8,12 +8,12 @@ from typing import Awaitable, Callable, Literal, Protocol
 
 from kernel.catalog import TemplateCatalog
 from kernel.errors import HumanInterventionRequired
-from kernel.models import RunRecord, RunState, SkillContext
+from kernel.models import RunRecord, RunState, OperatorContext
 from kernel.repository import RetryStatus
 from kernel.template import NodeSpec, Template
 
 MAX_ATTEMPTS = 3
-Skill = Callable[[SkillContext], Awaitable[dict]]
+Operator = Callable[[OperatorContext], Awaitable[dict]]
 OutcomeKind = Literal["ok", "hitl", "err"]
 
 
@@ -116,7 +116,7 @@ def _with_port(state: RunState, field: str, ref: str) -> RunState:
 async def advance_once(
     repo: SupportsKernel,
     source: Template | TemplateCatalog,
-    skills: dict[str, Skill],
+    operators: dict[str, Operator],
     worker_id: str,
     now: datetime,
 ) -> RunRecord | None:
@@ -143,15 +143,15 @@ async def advance_once(
     except RuntimeError as exc:
         return await repo.mark_failed(claimed.run_id, claimed.version, str(exc))
     missing = [
-        node.skill
+        node.operator
         for node in ready
-        if node.kind == "compute" and node.skill not in skills
+        if node.kind == "compute" and node.operator not in operators
     ]
     if missing:
         return await repo.mark_failed(
             claimed.run_id,
             claimed.version,
-            f"缺少技能 {missing[0]}",
+            f"缺少算子 {missing[0]}",
         )
 
     async def run_one(node: NodeSpec) -> _Outcome:
@@ -168,8 +168,8 @@ async def advance_once(
             loaded: dict[str, dict] = {}
             for field, ref in claimed.state.ports.items():
                 loaded[field] = await repo.get_artifact(ref)
-            payload = await skills[node.skill](
-                SkillContext(input_payload=claimed.state.input_payload, ports=loaded)
+            payload = await operators[node.operator](
+                OperatorContext(input_payload=claimed.state.input_payload, ports=loaded)
             )
         except HumanInterventionRequired as exc:
             return _Outcome("hitl", node, None, attempt, exc)
@@ -211,7 +211,7 @@ async def advance_once(
     record = claimed
     for index, item in enumerate(successes):
         if repo.in_transaction:
-            raise RuntimeError("落盘前技能事务必须已经结束")
+            raise RuntimeError("落盘前算子事务必须已经结束")
         assert item.payload is not None
         ref = await repo.put_artifact(item.payload)
         state = _with_port(state, item.node.output_field, ref)

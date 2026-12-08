@@ -11,7 +11,7 @@ class TemplateCatalog:
         self,
         template: Template,
         *,
-        skills: set[str] | None = None,
+        operators: set[str] | None = None,
         check_cycle: bool = True,
     ) -> None:
         if check_cycle:
@@ -21,10 +21,10 @@ class TemplateCatalog:
                 raise ValueError(f"{node.node_id} 的端口名为空")
             if node.kind == "human":
                 continue
-            if not node.skill:
-                raise ValueError(f"{node.node_id} 缺少技能")
-            if skills is not None and node.skill not in skills:
-                raise KeyError(node.skill)
+            if not node.operator:
+                raise ValueError(f"{node.node_id} 缺少算子")
+            if operators is not None and node.operator not in operators:
+                raise KeyError(node.operator)
         key = (template.template_id, template.version)
         if key in self._templates:
             raise ValueError(f"目录里已有 {template.template_id}@{template.version}")

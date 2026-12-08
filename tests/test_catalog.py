@@ -8,17 +8,17 @@ from kernel.worker import advance_once
 from tests.sample import NOW, INPUT
 
 
-def test_catalog_rejects_a_missing_skill() -> None:
+def test_catalog_rejects_a_missing_operator() -> None:
     catalog = TemplateCatalog()
     with pytest.raises(KeyError, match="search_pubmed"):
-        catalog.register(CHAIN, skills={"plan_pubmed_query"})
+        catalog.register(CHAIN, operators={"plan_pubmed_query"})
 
 
 def test_catalog_rejects_a_second_copy_of_the_same_version() -> None:
     catalog = TemplateCatalog()
-    catalog.register(CHAIN, skills={"plan_pubmed_query", "search_pubmed", "draft_section"})
+    catalog.register(CHAIN, operators={"plan_pubmed_query", "search_pubmed", "draft_section"})
     with pytest.raises(ValueError, match="已有"):
-        catalog.register(CHAIN, skills={"plan_pubmed_query", "search_pubmed", "draft_section"})
+        catalog.register(CHAIN, operators={"plan_pubmed_query", "search_pubmed", "draft_section"})
 
 
 def test_catalog_rejects_an_empty_port() -> None:
@@ -27,10 +27,10 @@ def test_catalog_rejects_an_empty_port() -> None:
         template_id="blank",
         version="0.1.0",
         entry="only",
-        nodes=[NodeSpec(node_id="only", skill="only", output_field="  ")],
+        nodes=[NodeSpec(node_id="only", operator="only", output_field="  ")],
     )
     with pytest.raises(ValueError, match="端口名"):
-        catalog.register(template, skills={"only"})
+        catalog.register(template, operators={"only"})
 
 
 async def test_unknown_version_is_not_claimed_and_blocks_ready() -> None:
@@ -40,10 +40,10 @@ async def test_unknown_version_is_not_claimed_and_blocks_ready() -> None:
         template_id="other.demo",
         version="9.9.9",
         entry="only",
-        nodes=[NodeSpec(node_id="only", skill="only", output_field="out")],
+        nodes=[NodeSpec(node_id="only", operator="only", output_field="out")],
     )
     catalog = TemplateCatalog()
-    catalog.register(other, skills={"only"})
+    catalog.register(other, operators={"only"})
 
     async def only(ctx) -> dict:
         return {"ok": True}
@@ -57,5 +57,5 @@ async def test_ready_passes_when_every_open_run_is_in_the_catalog() -> None:
     repo = MemoryRepository()
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
     catalog = TemplateCatalog()
-    catalog.register(CHAIN, skills={"plan_pubmed_query", "search_pubmed", "draft_section"})
+    catalog.register(CHAIN, operators={"plan_pubmed_query", "search_pubmed", "draft_section"})
     await require_ready(repo, catalog)

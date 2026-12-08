@@ -1,4 +1,4 @@
-"""模板数据。调度只读这份数据，不读技能源码。"""
+"""模板数据。调度只读这份数据，不读算子源码。"""
 
 from typing import Literal
 
@@ -9,7 +9,7 @@ NodeKind = Literal["compute", "human"]
 
 class NodeSpec(BaseModel):
     node_id: str
-    skill: str = ""
+    operator: str = ""
     kind: NodeKind = "compute"
     output_field: str
     dependencies: list[str] = Field(default_factory=list)

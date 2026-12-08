@@ -5,17 +5,17 @@ def test_ordered_ids() -> None:
     assert CHAIN.ordered_ids() == ["plan_query", "search_pubmed", "draft"]
 
 
-def test_each_node_names_skill_and_output_field() -> None:
+def test_each_node_names_operator_and_output_field() -> None:
     plan = CHAIN.node("plan_query")
     search = CHAIN.node("search_pubmed")
     draft = CHAIN.node("draft")
-    assert plan.skill == "plan_pubmed_query"
+    assert plan.operator == "plan_pubmed_query"
     assert plan.output_field == "query_ref"
     assert plan.dependencies == []
-    assert search.skill == "search_pubmed"
+    assert search.operator == "search_pubmed"
     assert search.output_field == "articles_ref"
     assert search.dependencies == ["plan_query"]
-    assert draft.skill == "draft_section"
+    assert draft.operator == "draft_section"
     assert draft.output_field == "draft_ref"
     assert draft.dependencies == ["search_pubmed"]
     assert CHAIN.template_id == "chain.demo"
