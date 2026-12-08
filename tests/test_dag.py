@@ -52,13 +52,17 @@ async def test_failed_parallel_node_does_not_rerun_sibling() -> None:
     calls = {"left": 0, "right": 0, "join": 0}
     operators = _parallel_operators(calls, fail_right=True)
     await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
-    first = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW)
+    first = await advance_once(
+        repo, PARALLEL_JOIN, operators, "worker-a", NOW, clock=lambda: NOW
+    )
     assert first is not None
     assert first.status == "retry_scheduled"
     assert "left" in first.outputs
     assert "right" not in first.outputs
     later = NOW + timedelta(seconds=1)
-    second = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", later)
+    second = await advance_once(
+        repo, PARALLEL_JOIN, operators, "worker-a", later, clock=lambda: later
+    )
     assert second is not None
     assert set(second.outputs) == {"left", "right"}
     assert calls["left"] == 1
@@ -416,18 +420,32 @@ async def test_rewind_gives_discarded_node_a_fresh_attempt_budget() -> None:
         "draft_section": plan,
     }
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    await advance_once(repo, CHAIN, operators, "worker-a", NOW)
+    await advance_once(repo, CHAIN, operators, "worker-a", NOW, clock=lambda: NOW)
     moment = NOW
     for _ in range(2):
         moment = moment + timedelta(seconds=1)
-        failed = await advance_once(repo, CHAIN, operators, "worker-a", moment)
+        failed = await advance_once(
+            repo,
+            CHAIN,
+            operators,
+            "worker-a",
+            moment,
+            clock=lambda current=moment: current,
+        )
         assert failed is not None
         assert failed.status == "retry_scheduled"
     assert failed.attempts["search_pubmed"] == 2
     rewound = await repo.rewind("run-1", CHAIN, ["plan_query"], moment)
     assert set(rewound.attempts) == {"plan_query"}
     moment = moment + timedelta(seconds=1)
-    again = await advance_once(repo, CHAIN, operators, "worker-a", moment)
+    again = await advance_once(
+        repo,
+        CHAIN,
+        operators,
+        "worker-a",
+        moment,
+        clock=lambda current=moment: current,
+    )
     assert again is not None
     assert again.status == "retry_scheduled"
     assert again.attempts["search_pubmed"] == 1

@@ -1,7 +1,12 @@
-"""按依赖就绪集推进。同一 Run 仍由一个 Worker 持有租约，节点各自落盘。"""
+"""按依赖就绪集推进。同一 Run 仍由一个 Worker 持有租约，节点各自落盘。
+
+算子必须 await，把事件循环让出来。同步 HTTP 由应用放到线程里。
+堵住事件循环时，租约心跳不会运行。
+"""
 
 import asyncio
 import contextlib
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Literal, Protocol
@@ -15,6 +20,9 @@ from kernel.template import NodeSpec, Template
 MAX_ATTEMPTS = 3
 Operator = Callable[[OperatorContext], Awaitable[dict]]
 OutcomeKind = Literal["ok", "hitl", "err"]
+Clock = Callable[[], datetime]
+
+logger = logging.getLogger(__name__)
 
 
 class SupportsKernel(Protocol):
@@ -119,9 +127,12 @@ async def advance_once(
     operators: dict[str, Operator],
     worker_id: str,
     now: datetime,
+    clock: Clock | None = None,
 ) -> RunRecord | None:
+    """领取并推进一个节点。clock 决定失败后的重试时刻，默认是当前时间。"""
     if repo.in_transaction:
         raise RuntimeError("领取前不应处于仓库事务中")
+    schedule = clock or (lambda: datetime.now(timezone.utc))
     catalog = _catalog_of(source)
     claimed = await repo.claim_next(worker_id, now, catalog.pins())
     if claimed is None:
@@ -190,7 +201,7 @@ async def advance_once(
             except asyncio.CancelledError:
                 raise
             except Exception:
-                return
+                logger.exception("续约失败 %s", claimed.run_id)
 
     pulse = asyncio.create_task(hold_lease())
     try:
@@ -245,7 +256,7 @@ async def advance_once(
                 version=version,
                 node_id=item.node.node_id,
                 error=str(item.error),
-                next_run_at=now + timedelta(seconds=item.attempt),
+                next_run_at=schedule() + timedelta(seconds=item.attempt),
                 attempt=item.attempt,
                 status=status,
                 release=release,

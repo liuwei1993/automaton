@@ -1,7 +1,10 @@
 """控制面记录。不包含著作字段。"""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
+
+# 未结束的 Run 释放后排在按真实时间创建的 Run 前面。
+CONTINUE_AT = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 from pydantic import BaseModel, Field
 

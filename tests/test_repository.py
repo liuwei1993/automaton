@@ -2,8 +2,9 @@ from datetime import timedelta
 
 import pytest
 
+from kernel.models import CONTINUE_AT
 from kernel.repository import MemoryRepository
-from tests.graphs import CHAIN
+from tests.graphs import CHAIN, GATE
 from tests.sample import NOW, INPUT
 
 
@@ -165,3 +166,64 @@ async def test_schedule_retry_can_keep_the_lease(repo: MemoryRepository) -> None
     assert held.worker_id == "worker-a"
     assert held.attempts["plan_query"] == 1
     assert await repo.claim_next("worker-b", NOW + timedelta(seconds=1)) is None
+
+
+async def test_unfinished_run_is_claimed_before_a_later_one(repo: MemoryRepository) -> None:
+    await repo.create_run("run-old", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    ref = await repo.put_artifact({"query": "asthma"})
+    done = await repo.complete_node(
+        run_id="run-old",
+        version=claimed.version,
+        node_id="plan_query",
+        output_ref=ref,
+        state=claimed.state,
+        attempt=1,
+        now=NOW,
+        current_node="search_pubmed",
+        finished=False,
+        release=True,
+    )
+    assert done.next_run_at == CONTINUE_AT
+    await repo.create_run("run-new", CHAIN, INPUT, NOW + timedelta(hours=1))
+    nxt = await repo.claim_next("worker-b", NOW + timedelta(hours=1))
+    assert nxt is not None
+    assert nxt.run_id == "run-old"
+
+
+async def test_create_run_keeps_the_existing_record(repo: MemoryRepository) -> None:
+    created = await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    repo._runs["run-1"].version = 4
+    repo._runs["run-1"].outputs["plan_query"] = "ref"
+    again = await repo.create_run("run-1", CHAIN, INPUT, NOW + timedelta(days=1))
+    assert again.version == 4
+    assert again.outputs["plan_query"] == "ref"
+    assert again.run_id == created.run_id
+    with pytest.raises(RuntimeError, match="其他模板"):
+        await repo.create_run("run-1", GATE, INPUT, NOW)
+
+
+async def test_claim_clears_the_previous_error(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    run = repo._runs["run-1"]
+    run.status = "retry_scheduled"
+    run.last_error = "down"
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    assert claimed.last_error is None
+    assert repo._runs["run-1"].last_error is None
+
+
+async def test_release_worker_makes_the_run_claimable(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    await repo.release_worker("worker-a")
+    stored = await repo.get_run("run-1")
+    assert stored.status == "pending"
+    assert stored.worker_id is None
+    assert stored.heartbeat_at is None
+    again = await repo.claim_next("worker-b", NOW)
+    assert again is not None
+    assert again.run_id == "run-1"

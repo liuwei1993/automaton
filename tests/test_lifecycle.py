@@ -19,11 +19,20 @@ async def test_retry_waits_longer_on_the_next_attempt() -> None:
 
     operators = {"plan_pubmed_query": down, "search_pubmed": down, "draft_section": down}
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    first = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
+    first = await advance_once(
+        repo, CHAIN, operators, "worker-a", NOW, clock=lambda: NOW
+    )
     assert first is not None
     assert first.status == "retry_scheduled"
     assert first.next_run_at == NOW + timedelta(seconds=1)
-    second = await advance_once(repo, CHAIN, operators, "worker-a", first.next_run_at)
+    second = await advance_once(
+        repo,
+        CHAIN,
+        operators,
+        "worker-a",
+        first.next_run_at,
+        clock=lambda: first.next_run_at,
+    )
     assert second is not None
     assert second.status == "retry_scheduled"
     assert second.next_run_at == first.next_run_at + timedelta(seconds=2)

@@ -8,7 +8,14 @@ from uuid import uuid4
 
 import asyncpg
 
-from kernel.models import Approval, RewindRevision, RunRecord, RunState, input_payload_of
+from kernel.models import (
+    CONTINUE_AT,
+    Approval,
+    RewindRevision,
+    RunRecord,
+    RunState,
+    input_payload_of,
+)
 from kernel.repository import Affects, RetryStatus, TransactionDepth, kept_nodes, plan_rewind
 from kernel.template import Template
 
@@ -60,13 +67,15 @@ class PostgresRepository:
             version=1,
             next_run_at=now,
         )
-        await self._execute(
+        row = await self._fetchrow(
             """
             INSERT INTO kernel_runs (
                 run_id, template_id, template_version, status, current_node,
                 state_payload, outputs, attempts, version, worker_id,
                 next_run_at, heartbeat_at, last_error
             ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,'{}'::jsonb,'{}'::jsonb,$7,NULL,$8,NULL,NULL)
+            ON CONFLICT (run_id) DO NOTHING
+            RETURNING *
             """,
             record.run_id,
             record.template_id,
@@ -77,7 +86,15 @@ class PostgresRepository:
             record.version,
             record.next_run_at,
         )
-        return record
+        if row is not None:
+            return _record(row)
+        existing = await self.get_run(run_id)
+        if (
+            existing.template_id != template.template_id
+            or existing.template_version != template.version
+        ):
+            raise RuntimeError(f"Run {run_id} 已绑定其他模板")
+        return existing
 
     async def get_run(self, run_id: str) -> RunRecord:
         row = await self._fetchrow("SELECT * FROM kernel_runs WHERE run_id = $1", run_id)
@@ -148,7 +165,11 @@ class PostgresRepository:
         row = await self._fetchrow(
             f"""
             UPDATE kernel_runs
-            SET status = 'running', worker_id = $1, heartbeat_at = $2, version = version + 1
+            SET status = 'running',
+                worker_id = $1,
+                heartbeat_at = $2,
+                last_error = NULL,
+                version = version + 1
             WHERE run_id = (
                 SELECT run_id FROM kernel_runs
                 WHERE status <> 'waiting_human'
@@ -191,6 +212,7 @@ class PostgresRepository:
         status = "succeeded" if finished else "pending"
         if not release:
             status = "running"
+        scheduled = now if finished else CONTINUE_AT
         row = await self._fetchrow(
             """
             UPDATE kernel_runs
@@ -215,12 +237,22 @@ class PostgresRepository:
             json.dumps({node_id: output_ref}),
             json.dumps({node_id: attempt}),
             release,
-            now,
+            scheduled,
             datetime.now(timezone.utc),
         )
         if row is None:
             raise RuntimeError(f"版本冲突: {run_id}")
         return _record(row)
+
+    async def release_worker(self, worker_id: str) -> None:
+        await self._execute(
+            """
+            UPDATE kernel_runs
+            SET status = 'pending', worker_id = NULL, heartbeat_at = NULL
+            WHERE worker_id = $1 AND status = 'running'
+            """,
+            worker_id,
+        )
 
     async def schedule_retry(
         self,

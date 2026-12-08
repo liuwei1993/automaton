@@ -5,7 +5,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import uuid4
 
-from kernel.models import Approval, RewindRevision, RunRecord, RunState, input_payload_of
+from kernel.models import (
+    CONTINUE_AT,
+    Approval,
+    RewindRevision,
+    RunRecord,
+    RunState,
+    input_payload_of,
+)
 from kernel.template import Template
 
 RetryStatus = Literal["retry_scheduled", "failed"]
@@ -56,6 +63,14 @@ class MemoryRepository:
         section: object,
         now: datetime,
     ) -> RunRecord:
+        existing = self._runs.get(run_id)
+        if existing is not None:
+            if (
+                existing.template_id != template.template_id
+                or existing.template_version != template.version
+            ):
+                raise RuntimeError(f"Run {run_id} 已绑定其他模板")
+            return existing.model_copy(deep=True)
         record = RunRecord(
             run_id=run_id,
             template_id=template.template_id,
@@ -79,6 +94,13 @@ class MemoryRepository:
 
     async def get_artifact(self, artifact_id: str) -> dict:
         return self._artifacts[artifact_id]
+
+    async def release_worker(self, worker_id: str) -> None:
+        for run in self._runs.values():
+            if run.worker_id == worker_id and run.status == "running":
+                run.status = "pending"
+                run.worker_id = None
+                run.heartbeat_at = None
 
     async def expire_lease(self, run_id: str, heartbeat_at: datetime) -> None:
         self._runs[run_id].heartbeat_at = heartbeat_at
@@ -112,6 +134,7 @@ class MemoryRepository:
             chosen.status = "running"
             chosen.worker_id = worker_id
             chosen.heartbeat_at = now
+            chosen.last_error = None
             chosen.version += 1
             return chosen.model_copy(deep=True)
         finally:
@@ -143,8 +166,8 @@ class MemoryRepository:
             if release:
                 run.worker_id = None
                 run.heartbeat_at = None
-                run.next_run_at = now
                 run.status = "succeeded" if finished else "pending"
+                run.next_run_at = now if finished else CONTINUE_AT
             else:
                 run.status = "running"
                 run.heartbeat_at = datetime.now(timezone.utc)

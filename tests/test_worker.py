@@ -80,12 +80,16 @@ async def test_crash_before_checkpoint_reruns_the_whole_node() -> None:
         "draft_section": flaky,
     }
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    failed = await advance_once(repo, CHAIN, operators, "worker-a", NOW)
+    failed = await advance_once(
+        repo, CHAIN, operators, "worker-a", NOW, clock=lambda: NOW
+    )
     assert failed is not None
     assert failed.status == "retry_scheduled"
     assert calls["n"] == 1
     later = NOW + timedelta(seconds=1)
-    second = await advance_once(repo, CHAIN, operators, "worker-b", later)
+    second = await advance_once(
+        repo, CHAIN, operators, "worker-b", later, clock=lambda: later
+    )
     assert second is not None
     assert second.current_node == "search_pubmed"
     assert calls["n"] == 2
@@ -154,13 +158,19 @@ async def test_heartbeat_failure_still_persists_the_operator_result(monkeypatch)
     repo = MemoryRepository()
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
 
-    async def instant(_seconds: float) -> None:
-        return None
+    parked = False
+
+    async def paced(_seconds: float) -> None:
+        nonlocal parked
+        if not parked:
+            parked = True
+            return None
+        await asyncio.Event().wait()
 
     async def boom(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("heartbeat down")
 
-    monkeypatch.setattr("kernel.worker.asyncio.sleep", instant)
+    monkeypatch.setattr("kernel.worker.asyncio.sleep", paced)
     repo.heartbeat = boom  # type: ignore[method-assign]
 
     async def plan(ctx: OperatorContext) -> dict:
