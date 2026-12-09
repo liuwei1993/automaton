@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import asyncpg
 
+from automaton.errors import InputConflict
 from automaton.models import (
     CONTINUE_AT,
     Approval,
@@ -57,13 +58,14 @@ class PostgresRepository:
         input: object,
         now: datetime,
     ) -> RunRecord:
+        payload = input_payload_of(input)
         record = RunRecord(
             run_id=run_id,
             template_id=template.template_id,
             template_version=template.version,
             status="pending",
             current_node=template.entry,
-            state=RunState(input_payload=input_payload_of(input)),
+            state=RunState(input_payload=payload),
             version=1,
             next_run_at=now,
         )
@@ -94,6 +96,8 @@ class PostgresRepository:
             or existing.template_version != template.version
         ):
             raise RuntimeError(f"Run {run_id} 已绑定其他模板")
+        if existing.state.input_payload != payload:
+            raise InputConflict(run_id)
         return existing
 
     async def get_run(self, run_id: str) -> RunRecord:

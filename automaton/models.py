@@ -27,6 +27,11 @@ class RunState(BaseModel):
     ports: dict[str, str] = Field(default_factory=dict)
 
 
+class NodeOutput(BaseModel):
+    payload: dict[str, Any]
+    finish_repeat: bool = False
+
+
 class OperatorContext(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 

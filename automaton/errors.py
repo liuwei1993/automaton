@@ -25,6 +25,14 @@ class RunCancelled(Exception):
         self.message = message
 
 
+class InputConflict(Exception):
+    """同一个 run_id 再次创建时输入不一致。"""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(run_id)
+        self.run_id = run_id
+
+
 class LeaseLost(Exception):
     """本轮已不能证明自己还持有租约。不落盘。"""
 

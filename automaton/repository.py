@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import uuid4
 
+from automaton.errors import InputConflict
 from automaton.models import (
     CONTINUE_AT,
     Approval,
@@ -63,6 +64,7 @@ class MemoryRepository:
         input: object,
         now: datetime,
     ) -> RunRecord:
+        payload = input_payload_of(input)
         existing = self._runs.get(run_id)
         if existing is not None:
             if (
@@ -70,6 +72,8 @@ class MemoryRepository:
                 or existing.template_version != template.version
             ):
                 raise RuntimeError(f"Run {run_id} 已绑定其他模板")
+            if existing.state.input_payload != payload:
+                raise InputConflict(run_id)
             return existing.model_copy(deep=True)
         record = RunRecord(
             run_id=run_id,
@@ -77,7 +81,7 @@ class MemoryRepository:
             template_version=template.version,
             status="pending",
             current_node=template.entry,
-            state=RunState(input_payload=input_payload_of(input)),
+            state=RunState(input_payload=payload),
             version=1,
             next_run_at=now,
         )

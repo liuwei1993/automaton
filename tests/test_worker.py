@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from automaton.errors import LeaseLost, RunCancelled, TerminalFailure
-from automaton.models import OperatorContext
+from automaton.models import NodeOutput, OperatorContext
 from automaton.repository import MemoryRepository
 from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN, PARALLEL_JOIN
@@ -741,8 +741,44 @@ async def test_finish_repeat_skips_remaining_items() -> None:
     assert done.status == "succeeded"
     assert called == [0]
     items = (await repo.get_artifact(done.outputs["research"]))["items"]
-    assert len(items) == 1
-    assert items[0]["n"] == 0
+    assert items == [{"n": 0}]
+
+
+async def test_node_output_finishes_repeat_without_a_control_key() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+
+    async def research(ctx: OperatorContext) -> NodeOutput:
+        assert ctx.index is not None
+        return NodeOutput(payload={"n": ctx.index}, finish_repeat=True)
+
+    await repo.create_run("run-1", template, {"groups": ["a", "b"]}, NOW)
+    done = await advance_once(repo, template, {"research_group": research}, "worker-a", NOW)
+    assert done is not None
+    assert done.status == "succeeded"
+    items = (await repo.get_artifact(done.outputs["research"]))["items"]
+    assert items == [{"n": 0}]
+
+
+async def test_operator_result_must_be_a_dict_or_node_output() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+
+    async def plan(ctx: OperatorContext) -> dict:
+        return "nope"  # type: ignore[return-value]
+
+    with pytest.raises(TypeError, match="NodeOutput"):
+        await advance_once(
+            repo,
+            CHAIN,
+            {"plan_pubmed_query": plan, "search_pubmed": plan, "draft_section": plan},
+            "worker-a",
+            NOW,
+        )
+    stored = await repo.get_run("run-1")
+    assert stored.status == "pending"
+    assert stored.worker_id is None
+    assert stored.outputs == {}
 
 
 async def test_run_cancelled_signal_is_terminal() -> None:

@@ -13,12 +13,12 @@ from typing import Any, Awaitable, Callable, Literal, Protocol
 
 from automaton.catalog import TemplateCatalog
 from automaton.errors import HumanInterventionRequired, LeaseLost, RunCancelled, TerminalFailure
-from automaton.models import RunRecord, RunState, OperatorContext
+from automaton.models import NodeOutput, OperatorContext, RunRecord, RunState
 from automaton.repository import RetryStatus
 from automaton.template import NodeSpec, Template
 
 MAX_ATTEMPTS = 3
-Operator = Callable[[OperatorContext], Awaitable[dict]]
+Operator = Callable[[OperatorContext], Awaitable[dict | NodeOutput]]
 OutcomeKind = Literal["ok", "hitl", "err", "terminal", "cancelled"]
 Clock = Callable[[], datetime]
 Delay = Callable[[int], timedelta]
@@ -146,6 +146,16 @@ class _Outcome:
     finish_repeat: bool = False
     empty_repeat: bool = False
     step_already_saved: bool = False
+
+
+def _split_operator_result(raw: object) -> tuple[dict, bool]:
+    if isinstance(raw, NodeOutput):
+        return dict(raw.payload), raw.finish_repeat
+    if isinstance(raw, dict):
+        payload = dict(raw)
+        finish = bool(payload.pop("finish_repeat", False))
+        return payload, finish
+    raise TypeError("算子必须返回字典或 NodeOutput")
 
 
 def _default_retry_delay(attempt: int) -> timedelta:
@@ -358,7 +368,7 @@ async def advance_once(
                     if field not in visible:
                         continue
                     loaded[field] = await repo.get_artifact(ref)
-                payload = await operators[node.operator](
+                raw = await operators[node.operator](
                     OperatorContext(
                         node_id=node.node_id,
                         index=index,
@@ -369,8 +379,6 @@ async def advance_once(
                         stop=stop,
                     )
                 )
-                if payload.get("finish_repeat"):
-                    finish = True
             except RunCancelled as exc:
                 return _Outcome("cancelled", node, None, attempt, exc, attempt_key=attempt_key)
             except TerminalFailure as exc:
@@ -379,6 +387,9 @@ async def advance_once(
                 return _Outcome("hitl", node, None, attempt, exc, attempt_key=attempt_key)
             except Exception as exc:
                 return _Outcome("err", node, None, attempt, exc, attempt_key=attempt_key)
+            payload, finish_signal = _split_operator_result(raw)
+            if finish_signal:
+                finish = True
             return _Outcome(
                 "ok",
                 node,

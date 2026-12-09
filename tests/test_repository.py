@@ -2,6 +2,7 @@ from datetime import timedelta
 
 import pytest
 
+from automaton.errors import InputConflict
 from automaton.models import CONTINUE_AT
 from automaton.repository import MemoryRepository
 from tests.graphs import CHAIN, GATE
@@ -204,6 +205,15 @@ async def test_create_run_keeps_the_existing_record(repo: MemoryRepository) -> N
     assert again.run_id == created.run_id
     with pytest.raises(RuntimeError, match="其他模板"):
         await repo.create_run("run-1", GATE, INPUT, NOW)
+
+
+async def test_create_run_rejects_a_different_input(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    with pytest.raises(InputConflict):
+        await repo.create_run("run-1", CHAIN, {"topic": "other"}, NOW)
+    stored = await repo.get_run("run-1")
+    assert stored.state.input_payload == INPUT
+    assert stored.version == 1
 
 
 async def test_claim_clears_the_previous_error(repo: MemoryRepository) -> None:
