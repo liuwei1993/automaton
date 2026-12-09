@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -266,6 +267,19 @@ async def test_release_worker_rejects_the_old_version(repo: MemoryRepository) ->
     assert after.status == "pending"
     assert after.worker_id is None
     assert after.version == stored.version
+
+
+async def test_concurrent_claim_next_takes_the_run_once(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    first, second = await asyncio.gather(
+        repo.claim_next("worker-a", NOW),
+        repo.claim_next("worker-b", NOW),
+    )
+    claimed = [item for item in (first, second) if item is not None]
+    assert len(claimed) == 1
+    assert claimed[0].run_id == "run-1"
+    stored = await repo.get_run("run-1")
+    assert stored.worker_id == claimed[0].worker_id
 
 
 async def test_heartbeat_reports_ownership(repo: MemoryRepository) -> None:

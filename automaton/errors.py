@@ -1,5 +1,7 @@
 """算子可以抛出的调度信号。"""
 
+from datetime import timedelta
+
 
 class HumanInterventionRequired(Exception):
     """当前节点需要人处理。引擎据此挂起，不记失败次数。"""
@@ -23,6 +25,17 @@ class RunCancelled(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+class HeartbeatIntervalError(Exception):
+    """心跳间隔盖不住租约。"""
+
+    def __init__(self, heartbeat_interval: float, lease: timedelta) -> None:
+        super().__init__(
+            f"心跳间隔 {heartbeat_interval} 秒的两倍必须小于租约 {lease.total_seconds()} 秒"
+        )
+        self.heartbeat_interval = heartbeat_interval
+        self.lease = lease
 
 
 class InputConflict(Exception):

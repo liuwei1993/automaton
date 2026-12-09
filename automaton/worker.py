@@ -12,7 +12,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Literal, Protocol
 
 from automaton.catalog import TemplateCatalog
-from automaton.errors import HumanInterventionRequired, LeaseLost, RunCancelled, TerminalFailure
+from automaton.errors import (
+    HeartbeatIntervalError,
+    HumanInterventionRequired,
+    LeaseLost,
+    RunCancelled,
+    TerminalFailure,
+)
 from automaton.models import NodeOutput, OperatorContext, RunRecord, RunState
 from automaton.repository import RetryStatus
 from automaton.template import NodeSpec, Template
@@ -28,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 class SupportsKernel(Protocol):
     in_transaction: bool
+    lease: timedelta
 
     async def claim_next(
         self,
@@ -162,18 +169,11 @@ def _default_retry_delay(attempt: int) -> timedelta:
     return timedelta(seconds=attempt)
 
 
-def _attempt_limit(node: NodeSpec, call_max: int) -> int | None:
-    """节点显式写出的次数优先。没写时用这次调用的 max_attempts。None 表示不限。"""
-    if "max_attempts" in node.model_fields_set:
-        return node.max_attempts
-    return call_max
-
-
-def _exhausted(node: NodeSpec, attempt: int, call_max: int) -> bool:
-    limit = _attempt_limit(node, call_max)
-    if limit is None:
+def _exhausted(node: NodeSpec, attempt: int) -> bool:
+    """节点字段是唯一上限。None 表示不限。"""
+    if node.max_attempts is None:
         return False
-    return attempt >= limit
+    return attempt >= node.max_attempts
 
 
 def _repeat_list(node: NodeSpec, payload: dict[str, Any]) -> list:
@@ -229,13 +229,14 @@ async def advance_once(
     clock: Clock | None = None,
     *,
     run_id: str | None = None,
-    max_attempts: int = MAX_ATTEMPTS,
     heartbeat_interval: float = 10,
     retry_delay: Delay | None = None,
 ) -> RunRecord | None:
     """领取并推进当前就绪集。重复节点一次只提交下一项。"""
     if repo.in_transaction:
         raise RuntimeError("领取前不应处于仓库事务中")
+    if heartbeat_interval <= 0 or heartbeat_interval * 2 >= repo.lease.total_seconds():
+        raise HeartbeatIntervalError(heartbeat_interval, repo.lease)
     schedule = clock or (lambda: datetime.now(timezone.utc))
     delay = retry_delay or _default_retry_delay
     catalog = _catalog_of(source)
@@ -456,7 +457,7 @@ async def advance_once(
         successes = [item for item in results if item.kind == "ok"]
         hitl = next((item for item in results if item.kind == "hitl"), None)
         errors = [item for item in results if item.kind == "err"]
-        errors.sort(key=lambda item: _exhausted(item.node, item.attempt, max_attempts))
+        errors.sort(key=lambda item: _exhausted(item.node, item.attempt))
         cancelled = any(item.kind == "cancelled" for item in results)
         terminals = [item for item in results if item.kind == "terminal"]
 
@@ -606,12 +607,12 @@ async def advance_once(
                 repo.mark_failed(claimed.run_id, version, str(terminals[0].error)),
             )
 
-        exhausted = any(_exhausted(item.node, item.attempt, max_attempts) for item in errors)
+        exhausted = any(_exhausted(item.node, item.attempt) for item in errors)
         if errors:
             for index, item in enumerate(errors):
                 assert item.error is not None
                 status: RetryStatus = (
-                    "failed" if _exhausted(item.node, item.attempt, max_attempts) else "retry_scheduled"
+                    "failed" if _exhausted(item.node, item.attempt) else "retry_scheduled"
                 )
                 release = index == len(errors) - 1 and (exhausted or hitl is None)
                 stored = await _store(

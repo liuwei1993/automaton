@@ -1,9 +1,10 @@
 import asyncio
+import inspect
 from datetime import timedelta
 
 import pytest
 
-from automaton.errors import LeaseLost, RunCancelled, TerminalFailure
+from automaton.errors import HeartbeatIntervalError, LeaseLost, RunCancelled, TerminalFailure
 from automaton.models import NodeOutput, OperatorContext
 from automaton.repository import MemoryRepository
 from automaton.template import NodeSpec, Template
@@ -122,6 +123,7 @@ async def test_third_failure_marks_run_failed() -> None:
     final = await repo.get_run("run-1")
     assert final.status == "failed"
     assert calls["n"] == MAX_ATTEMPTS
+    assert "max_attempts" not in inspect.signature(advance_once).parameters
     assert await advance_once(repo, CHAIN, operators, "worker-a", moment) is None
 
 
@@ -335,6 +337,24 @@ async def test_heartbeat_uses_the_schedule_clock(monkeypatch) -> None:
     assert done.outputs["plan_query"]
 
 
+async def test_heartbeat_interval_must_be_shorter_than_half_the_lease() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    with pytest.raises(HeartbeatIntervalError):
+        await advance_once(
+            repo,
+            CHAIN,
+            {},
+            "worker-a",
+            NOW,
+            heartbeat_interval=repo.lease.total_seconds(),
+        )
+    stored = await repo.get_run("run-1")
+    assert stored.status == "pending"
+    assert stored.worker_id is None
+    assert stored.version == 1
+
+
 async def test_transaction_flag_stays_on_the_task() -> None:
     repo = MemoryRepository()
     seen: dict[str, bool] = {}
@@ -364,14 +384,22 @@ async def test_first_failure_can_end_the_run() -> None:
         "search_pubmed": always_down,
         "draft_section": always_down,
     }
-    await repo.create_run("run-1", CHAIN, INPUT, NOW)
-    failed = await advance_once(
-        repo, CHAIN, operators, "worker-a", NOW, max_attempts=1
+    template = CHAIN.model_copy(
+        update={
+            "nodes": [
+                node.model_copy(update={"max_attempts": 1})
+                if node.node_id == "plan_query"
+                else node
+                for node in CHAIN.nodes
+            ]
+        }
     )
+    await repo.create_run("run-1", template, INPUT, NOW)
+    failed = await advance_once(repo, template, operators, "worker-a", NOW)
     assert failed is not None
     assert failed.status == "failed"
     assert failed.attempts["plan_query"] == 1
-    assert await advance_once(repo, CHAIN, operators, "worker-a", NOW, max_attempts=1) is None
+    assert await advance_once(repo, template, operators, "worker-a", NOW) is None
 
 
 async def test_operator_does_not_see_a_sibling_port() -> None:

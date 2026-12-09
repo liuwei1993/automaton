@@ -1,7 +1,9 @@
 """内存仓库。claim、complete、schedule_retry 各自开关 in_transaction，调用返回前必须关掉。"""
 
+import asyncio
 import contextvars
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from typing import Literal
 from uuid import uuid4
 
@@ -18,6 +20,15 @@ from automaton.template import Template
 
 RetryStatus = Literal["retry_scheduled", "failed"]
 Affects = Literal["self", "downstream"]
+
+
+def _exclusive(method):
+    @wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        async with self._lock:
+            return await method(self, *args, **kwargs)
+
+    return wrapped
 
 
 class TransactionDepth:
@@ -43,6 +54,7 @@ class TransactionDepth:
 class MemoryRepository:
     def __init__(self, lease: timedelta = timedelta(seconds=30)) -> None:
         self.lease = lease
+        self._lock = asyncio.Lock()
         self._tx = TransactionDepth()
         self._runs: dict[str, RunRecord] = {}
         self._artifacts: dict[str, dict] = {}
@@ -57,6 +69,7 @@ class MemoryRepository:
     def _exit_tx(self) -> None:
         self._tx.exit()
 
+    @_exclusive
     async def create_run(
         self,
         run_id: str,
@@ -99,6 +112,7 @@ class MemoryRepository:
     async def get_artifact(self, artifact_id: str) -> dict:
         return self._artifacts[artifact_id]
 
+    @_exclusive
     async def release_worker(self, worker_id: str) -> None:
         for run in self._runs.values():
             if run.worker_id == worker_id and run.status == "running":
@@ -107,6 +121,7 @@ class MemoryRepository:
                 run.heartbeat_at = None
                 run.version += 1
 
+    @_exclusive
     async def release_if_owner(self, run_id: str, version: int, worker_id: str) -> bool:
         run = self._runs.get(run_id)
         if (
@@ -133,6 +148,7 @@ class MemoryRepository:
             and (run.template_id, run.template_version) not in pins
         )
 
+    @_exclusive
     async def claim_next(
         self,
         worker_id: str,
@@ -160,6 +176,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def claim_run(
         self,
         run_id: str,
@@ -185,6 +202,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def complete_node(
         self,
         run_id: str,
@@ -220,6 +238,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def schedule_retry(
         self,
         run_id: str,
@@ -253,6 +272,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def save_step(
         self,
         run_id: str,
@@ -287,6 +307,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def defer(
         self,
         run_id: str,
@@ -307,6 +328,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def cancel(self, run_id: str) -> RunRecord:
         self._enter_tx()
         try:
@@ -323,6 +345,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def mark_failed(self, run_id: str, version: int, error: str) -> RunRecord:
         self._enter_tx()
         try:
@@ -336,6 +359,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def mark_succeeded(self, run_id: str, version: int) -> RunRecord:
         self._enter_tx()
         try:
@@ -349,6 +373,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def suspend_human(
         self,
         run_id: str,
@@ -369,6 +394,7 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def resume(
         self,
         run_id: str,
@@ -405,6 +431,26 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    def _write_rewind(
+        self,
+        run_id: str,
+        template: Template,
+        kept: list[str],
+        now: datetime,
+        *,
+        require_closure: bool,
+    ) -> RunRecord:
+        updated = plan_rewind(
+            self._runs[run_id],
+            template,
+            kept,
+            now,
+            require_closure=require_closure,
+        )
+        self._runs[run_id] = updated
+        return updated.model_copy(deep=True)
+
+    @_exclusive
     async def rewind(
         self,
         run_id: str,
@@ -416,18 +462,17 @@ class MemoryRepository:
     ) -> RunRecord:
         self._enter_tx()
         try:
-            updated = plan_rewind(
-                self._runs[run_id],
+            return self._write_rewind(
+                run_id,
                 template,
                 kept,
                 now,
                 require_closure=require_closure,
             )
-            self._runs[run_id] = updated
-            return updated.model_copy(deep=True)
         finally:
             self._exit_tx()
 
+    @_exclusive
     async def rewind_from(
         self,
         run_id: str,
@@ -437,15 +482,20 @@ class MemoryRepository:
         *,
         affects: Affects = "downstream",
     ) -> RunRecord:
-        kept = kept_nodes(template, set(self._runs[run_id].outputs), node_id, affects)
-        return await self.rewind(
-            run_id,
-            template,
-            kept,
-            now,
-            require_closure=affects != "self",
-        )
+        self._enter_tx()
+        try:
+            kept = kept_nodes(template, set(self._runs[run_id].outputs), node_id, affects)
+            return self._write_rewind(
+                run_id,
+                template,
+                kept,
+                now,
+                require_closure=affects != "self",
+            )
+        finally:
+            self._exit_tx()
 
+    @_exclusive
     async def heartbeat(
         self,
         run_id: str,
