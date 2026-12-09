@@ -141,6 +141,31 @@ class MemoryRepository:
         finally:
             self._exit_tx()
 
+    async def claim_run(
+        self,
+        run_id: str,
+        worker_id: str,
+        now: datetime,
+        pins: set[tuple[str, str]] | None = None,
+    ) -> RunRecord | None:
+        self._enter_tx()
+        try:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise KeyError(run_id)
+            if pins is not None and (run.template_id, run.template_version) not in pins:
+                return None
+            if not self._runnable(run, now):
+                return None
+            run.status = "running"
+            run.worker_id = worker_id
+            run.heartbeat_at = now
+            run.last_error = None
+            run.version += 1
+            return run.model_copy(deep=True)
+        finally:
+            self._exit_tx()
+
     async def complete_node(
         self,
         run_id: str,

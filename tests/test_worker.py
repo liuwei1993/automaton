@@ -545,6 +545,75 @@ async def test_repeat_field_must_be_a_list() -> None:
     assert "groups" in (failed.last_error or "")
 
 
+async def test_run_id_claims_only_that_run() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-early", CHAIN, {"who": "early"}, NOW)
+    await repo.create_run("run-late", CHAIN, {"who": "late"}, NOW)
+    seen: list[str] = []
+
+    async def plan(ctx: OperatorContext) -> dict:
+        seen.append(ctx.input_payload["who"])
+        return {"query": "asthma"}
+
+    operators = {
+        "plan_pubmed_query": plan,
+        "search_pubmed": plan,
+        "draft_section": plan,
+    }
+    stepped = await advance_once(
+        repo, CHAIN, operators, "worker-a", NOW, run_id="run-late"
+    )
+    assert stepped is not None
+    assert stepped.run_id == "run-late"
+    assert seen == ["late"]
+    early = await repo.get_run("run-early")
+    assert early.status == "pending"
+    assert early.outputs == {}
+
+
+async def test_run_id_waits_until_retry_is_due() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW + timedelta(seconds=30))
+    called = {"n": 0}
+
+    async def plan(ctx: OperatorContext) -> dict:
+        called["n"] += 1
+        return {"query": "asthma"}
+
+    waiting = await advance_once(
+        repo,
+        CHAIN,
+        {"plan_pubmed_query": plan, "search_pubmed": plan, "draft_section": plan},
+        "worker-a",
+        NOW,
+        run_id="run-1",
+    )
+    assert waiting is not None
+    assert waiting.status == "pending"
+    assert waiting.outputs == {}
+    assert called["n"] == 0
+
+
+async def test_finish_repeat_skips_remaining_items() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+    called: list[int] = []
+
+    async def research(ctx: OperatorContext) -> dict:
+        assert ctx.index is not None
+        called.append(ctx.index)
+        return {"n": ctx.index, "finish_repeat": True}
+
+    await repo.create_run("run-1", template, {"groups": ["a", "b", "c"]}, NOW)
+    done = await advance_once(repo, template, {"research_group": research}, "worker-a", NOW)
+    assert done is not None
+    assert done.status == "succeeded"
+    assert called == [0]
+    items = (await repo.get_artifact(done.outputs["research"]))["items"]
+    assert len(items) == 1
+    assert items[0]["n"] == 0
+
+
 async def test_run_cancelled_signal_is_terminal() -> None:
     repo = MemoryRepository()
     template = _repeat_template(_research_node())

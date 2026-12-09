@@ -195,6 +195,56 @@ class PostgresRepository:
             return None
         return _record(row)
 
+    async def claim_run(
+        self,
+        run_id: str,
+        worker_id: str,
+        now: datetime,
+        pins: set[tuple[str, str]] | None = None,
+    ) -> RunRecord | None:
+        lease_seconds = int(self.lease.total_seconds())
+        pin_sql = ""
+        args: list[Any] = [worker_id, now, lease_seconds, run_id]
+        if pins is not None:
+            pin_sql = """
+                AND (template_id, template_version) IN (
+                    SELECT * FROM unnest($5::text[], $6::text[])
+                )
+            """
+            args.extend([[item[0] for item in pins], [item[1] for item in pins]])
+        row = await self._fetchrow(
+            f"""
+            UPDATE kernel_runs
+            SET status = 'running',
+                worker_id = $1,
+                heartbeat_at = $2,
+                last_error = NULL,
+                version = version + 1
+            WHERE run_id = (
+                SELECT run_id FROM kernel_runs
+                WHERE run_id = $4
+                AND status <> 'waiting_human'
+                AND (
+                    (
+                        status IN ('pending', 'retry_scheduled') AND next_run_at <= $2
+                    ) OR (
+                        status = 'running'
+                        AND heartbeat_at IS NOT NULL
+                        AND heartbeat_at + make_interval(secs => $3) < $2
+                    )
+                )
+                {pin_sql}
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            RETURNING *
+            """,
+            *args,
+        )
+        if row is None:
+            return None
+        return _record(row)
+
     async def complete_node(
         self,
         run_id: str,

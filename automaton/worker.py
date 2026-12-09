@@ -36,6 +36,14 @@ class SupportsKernel(Protocol):
         pins: set[tuple[str, str]] | None = None,
     ) -> RunRecord | None: ...
 
+    async def claim_run(
+        self,
+        run_id: str,
+        worker_id: str,
+        now: datetime,
+        pins: set[tuple[str, str]] | None = None,
+    ) -> RunRecord | None: ...
+
     async def get_run(self, run_id: str) -> RunRecord: ...
 
     async def put_artifact(self, payload: dict) -> str: ...
@@ -206,6 +214,7 @@ async def advance_once(
     now: datetime,
     clock: Clock | None = None,
     *,
+    run_id: str | None = None,
     max_attempts: int = MAX_ATTEMPTS,
     heartbeat_interval: float = 10,
     retry_delay: Delay | None = None,
@@ -216,9 +225,15 @@ async def advance_once(
     schedule = clock or (lambda: datetime.now(timezone.utc))
     delay = retry_delay or _default_retry_delay
     catalog = _catalog_of(source)
-    claimed = await repo.claim_next(worker_id, now, catalog.pins())
-    if claimed is None:
-        return None
+    pins = catalog.pins()
+    if run_id is None:
+        claimed = await repo.claim_next(worker_id, now, pins)
+        if claimed is None:
+            return None
+    else:
+        claimed = await repo.claim_run(run_id, worker_id, now, pins)
+        if claimed is None:
+            return await repo.get_run(run_id)
     template = catalog.get(claimed.template_id, claimed.template_version)
     completed = set(claimed.outputs)
     all_ids = {node.node_id for node in template.nodes}
@@ -344,6 +359,8 @@ async def advance_once(
                     ports=loaded,
                 )
             )
+            if payload.get("finish_repeat"):
+                finish = True
         except RunCancelled as exc:
             return _Outcome("cancelled", node, None, attempt, exc, attempt_key=attempt_key)
         except TerminalFailure as exc:
