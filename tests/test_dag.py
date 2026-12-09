@@ -2,7 +2,7 @@ from datetime import timedelta
 
 import pytest
 
-from automaton.errors import HumanInterventionRequired
+from automaton.errors import HumanInterventionRequired, RunCancelled, TerminalFailure
 from automaton.models import OperatorContext
 from automaton.repository import MemoryRepository
 from automaton.template import NodeSpec, Template
@@ -67,6 +67,62 @@ async def test_failed_parallel_node_does_not_rerun_sibling() -> None:
     assert set(second.outputs) == {"left", "right"}
     assert calls["left"] == 1
     assert calls["right"] == 2
+    assert calls["join"] == 0
+
+
+async def test_terminal_failure_keeps_successful_sibling() -> None:
+    repo = MemoryRepository()
+    calls = {"left": 0, "right": 0, "join": 0}
+
+    async def left(ctx: OperatorContext) -> dict:
+        calls["left"] += 1
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        calls["right"] += 1
+        raise TerminalFailure("right removed")
+
+    async def join(ctx: OperatorContext) -> dict:
+        calls["join"] += 1
+        return {"joined": True}
+
+    operators = {"left": left, "right": right, "join": join}
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+    failed = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW)
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.last_error == "right removed"
+    assert "left" in failed.outputs
+    assert "right" not in failed.outputs
+    assert await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW) is None
+    assert calls == {"left": 1, "right": 1, "join": 0}
+
+
+async def test_cancel_keeps_successful_sibling() -> None:
+    repo = MemoryRepository()
+    calls = {"left": 0, "right": 0, "join": 0}
+
+    async def left(ctx: OperatorContext) -> dict:
+        calls["left"] += 1
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        calls["right"] += 1
+        raise RunCancelled("停止")
+
+    async def join(ctx: OperatorContext) -> dict:
+        calls["join"] += 1
+        return {"joined": True}
+
+    operators = {"left": left, "right": right, "join": join}
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+    stopped = await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW)
+    assert stopped is not None
+    assert stopped.status == "cancelled"
+    assert "left" in stopped.outputs
+    assert "right" not in stopped.outputs
+    assert await advance_once(repo, PARALLEL_JOIN, operators, "worker-a", NOW) is None
+    assert calls["left"] == 1
     assert calls["join"] == 0
 
 

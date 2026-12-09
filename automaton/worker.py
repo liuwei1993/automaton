@@ -442,20 +442,12 @@ async def advance_once(
                 raise LeaseLost(claimed.run_id, released=lease_transport)
         order = {node_id: index for index, node_id in enumerate(order_ids)}
         results.sort(key=lambda item: order[item.node.node_id])
-        if any(item.kind == "cancelled" for item in results):
-            return await repo.cancel(claimed.run_id)
-        terminals = [item for item in results if item.kind == "terminal"]
-        if terminals:
-            assert terminals[0].error is not None
-            return await _apply(
-                repo,
-                claimed.run_id,
-                repo.mark_failed(claimed.run_id, claimed.version, str(terminals[0].error)),
-            )
         successes = [item for item in results if item.kind == "ok"]
         hitl = next((item for item in results if item.kind == "hitl"), None)
         errors = [item for item in results if item.kind == "err"]
         errors.sort(key=lambda item: _exhausted(item.node, item.attempt, max_attempts))
+        cancelled = any(item.kind == "cancelled" for item in results)
+        terminals = [item for item in results if item.kind == "terminal"]
 
         version = claimed.version
         state = claimed.state
@@ -470,7 +462,13 @@ async def advance_once(
         for index, item in enumerate(successes):
             if repo.in_transaction:
                 raise RuntimeError("落盘前算子事务必须已经结束")
-            release = index == len(successes) - 1 and hitl is None and not errors
+            release = (
+                index == len(successes) - 1
+                and hitl is None
+                and not errors
+                and not cancelled
+                and not terminals
+            )
             if item.finish_repeat and item.empty_repeat:
                 ref = await repo.put_artifact({"items": []})
                 state = _with_port(state, item.node.output_field, ref)
@@ -586,6 +584,16 @@ async def advance_once(
                 return stored
             version = stored.version
             record = stored
+
+        if cancelled:
+            return await repo.cancel(claimed.run_id)
+        if terminals:
+            assert terminals[0].error is not None
+            return await _apply(
+                repo,
+                claimed.run_id,
+                repo.mark_failed(claimed.run_id, version, str(terminals[0].error)),
+            )
 
         exhausted = any(_exhausted(item.node, item.attempt, max_attempts) for item in errors)
         if errors:
