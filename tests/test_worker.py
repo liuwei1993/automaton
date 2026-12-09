@@ -255,6 +255,43 @@ async def test_stolen_lease_is_not_released(monkeypatch) -> None:
     assert stored.outputs == {}
 
 
+async def test_persist_error_releases_the_lease_and_keeps_earlier_nodes() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+    calls = {"n": 0}
+    original = repo.put_artifact
+
+    async def flaky(payload: dict) -> str:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("disk full")
+        return await original(payload)
+
+    repo.put_artifact = flaky  # type: ignore[method-assign]
+
+    async def left(ctx: OperatorContext) -> dict:
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        return {"side": "right"}
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        await advance_once(
+            repo,
+            PARALLEL_JOIN,
+            {"left": left, "right": right},
+            "worker-a",
+            NOW,
+        )
+
+    stored = await repo.get_run("run-1")
+    assert stored.status == "pending"
+    assert stored.worker_id is None
+    assert set(stored.outputs) == {"left"}
+    artifact = await repo.get_artifact(stored.outputs["left"])
+    assert artifact == {"side": "left"}
+
+
 async def test_heartbeat_uses_the_schedule_clock(monkeypatch) -> None:
     repo = MemoryRepository()
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
