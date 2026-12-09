@@ -195,10 +195,11 @@ async def test_missing_dependency_fails_the_run() -> None:
         raise AssertionError("依赖不满足时不应调用算子")
 
     await repo.create_run("run-1", broken, INPUT, NOW)
-    failed = await advance_once(repo, broken, {"only": only}, "worker-a", NOW)
-    assert failed is not None
-    assert failed.status == "failed"
-    assert failed.last_error == "节点 only 依赖了不存在的节点 missing"
+    with pytest.raises(ValueError, match="不存在的节点"):
+        await advance_once(repo, broken, {"only": only}, "worker-a", NOW)
+    stored = await repo.get_run("run-1")
+    assert stored.status == "pending"
+    assert stored.version == 1
 
 
 async def test_rewind_drops_downstream_without_rerunning_prefix() -> None:
@@ -283,7 +284,7 @@ def _review_template() -> Template:
             NodeSpec(
                 node_id="review_gate",
                 operator="review_gate",
-                output_field="draft_ref",
+                output_field="review_ref",
                 dependencies=["plan_query"],
             ),
             NodeSpec(
@@ -414,12 +415,13 @@ async def test_rewind_restores_shared_output_port() -> None:
         ["plan_query", "search_pubmed", "review_gate"],
         NOW,
     )
-    assert rewound.state.ports["draft_ref"] == approval
+    assert rewound.state.ports["review_ref"] == approval
     assert rewound.state.ports["articles_ref"] == rewound.outputs["search_pubmed"]
     assert "draft" not in rewound.outputs
+    assert "draft_ref" not in rewound.state.ports
     assert rewound.revisions[-1].discarded_outputs["draft"] == prose
     assert await repo.get_artifact(prose) == {"markdown": "正文"}
-    assert await repo.get_artifact(rewound.state.ports["draft_ref"]) == {"approved": True}
+    assert await repo.get_artifact(rewound.state.ports["review_ref"]) == {"approved": True}
 
 
 async def test_open_batch_is_not_claimable_before_suspend() -> None:

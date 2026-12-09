@@ -14,6 +14,21 @@ class TemplateCatalog:
         operators: set[str] | None = None,
         check_cycle: bool = True,
     ) -> None:
+        seen_ids: set[str] = set()
+        seen_fields: set[str] = set()
+        for node in template.nodes:
+            if node.node_id in seen_ids:
+                raise ValueError(f"节点 {node.node_id} 重复")
+            seen_ids.add(node.node_id)
+            if node.output_field in seen_fields:
+                raise ValueError(f"端口 {node.output_field} 重复")
+            seen_fields.add(node.output_field)
+        if template.entry not in seen_ids:
+            raise ValueError(f"入口 {template.entry} 不在节点列表中")
+        for node in template.nodes:
+            for dep in node.dependencies:
+                if dep not in seen_ids:
+                    raise ValueError(f"节点 {node.node_id} 依赖了不存在的节点 {dep}")
         if check_cycle:
             template.ordered_ids()
         for node in template.nodes:

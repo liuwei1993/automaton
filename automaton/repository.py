@@ -7,7 +7,7 @@ from functools import wraps
 from typing import Literal
 from uuid import uuid4
 
-from automaton.errors import InputConflict
+from automaton.errors import InputConflict, LeaseHeld, VersionConflict
 from automaton.models import (
     CONTINUE_AT,
     Approval,
@@ -440,6 +440,9 @@ class MemoryRepository:
         *,
         require_closure: bool,
     ) -> RunRecord:
+        current = self._runs[run_id]
+        if _lease_active(current, now, self.lease):
+            raise LeaseHeld(run_id)
         updated = plan_rewind(
             self._runs[run_id],
             template,
@@ -514,7 +517,7 @@ class MemoryRepository:
     def _locked(self, run_id: str, version: int) -> RunRecord:
         run = self._runs[run_id]
         if run.version != version:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return run
 
     def _runnable(self, run: RunRecord, now: datetime) -> bool:
@@ -523,6 +526,12 @@ class MemoryRepository:
         if run.status != "running" or run.heartbeat_at is None:
             return False
         return run.heartbeat_at + self.lease < now
+
+
+def _lease_active(run: RunRecord, now: datetime, lease: timedelta) -> bool:
+    if run.status != "running" or run.heartbeat_at is None:
+        return False
+    return run.heartbeat_at + lease >= now
 
 
 def _attempt_kept(key: str, kept: set[str]) -> bool:

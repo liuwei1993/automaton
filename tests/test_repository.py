@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 
-from automaton.errors import InputConflict
+from automaton.errors import InputConflict, LeaseHeld, VersionConflict
 from automaton.models import CONTINUE_AT
 from automaton.repository import MemoryRepository
 from tests.graphs import CHAIN, GATE
@@ -55,7 +55,7 @@ async def test_version_conflict(repo: MemoryRepository) -> None:
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
     claimed = await repo.claim_next("worker-a", NOW)
     assert claimed is not None
-    with pytest.raises(RuntimeError, match="版本冲突"):
+    with pytest.raises(VersionConflict):
         await repo.complete_node(
             run_id="run-1",
             version=claimed.version - 1,
@@ -250,7 +250,7 @@ async def test_release_worker_rejects_the_old_version(repo: MemoryRepository) ->
     stored = await repo.get_run("run-1")
     assert stored.version == claimed.version + 1
     assert stored.next_run_at == NOW
-    with pytest.raises(RuntimeError, match="版本冲突"):
+    with pytest.raises(VersionConflict):
         await repo.complete_node(
             run_id="run-1",
             version=claimed.version,
@@ -267,6 +267,29 @@ async def test_release_worker_rejects_the_old_version(repo: MemoryRepository) ->
     assert after.status == "pending"
     assert after.worker_id is None
     assert after.version == stored.version
+
+
+async def test_rewind_rejects_an_active_lease(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    with pytest.raises(LeaseHeld):
+        await repo.rewind("run-1", CHAIN, [], NOW)
+    stored = await repo.get_run("run-1")
+    assert stored.status == "running"
+    assert stored.version == claimed.version
+    assert stored.worker_id == "worker-a"
+
+
+async def test_rewind_allows_an_expired_running_lease(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    await repo.expire_lease("run-1", NOW - timedelta(seconds=31))
+    rewound = await repo.rewind("run-1", CHAIN, [], NOW)
+    assert rewound.status == "pending"
+    assert rewound.worker_id is None
+    assert rewound.version == claimed.version + 1
 
 
 async def test_concurrent_claim_next_takes_the_run_once(repo: MemoryRepository) -> None:

@@ -40,6 +40,69 @@ def test_catalog_rejects_repeat_on_a_human_node() -> None:
         catalog.register(template)
 
 
+def _solo(entry: str = "only", **overrides: object) -> Template:
+    node = {"node_id": "only", "operator": "only", "output_field": "out"}
+    node.update(overrides)
+    return Template(
+        template_id="shape",
+        version="1",
+        entry=entry,
+        nodes=[NodeSpec(**node)],  # type: ignore[arg-type]
+    )
+
+
+def test_catalog_rejects_a_duplicate_node_id() -> None:
+    template = Template(
+        template_id="shape",
+        version="1",
+        entry="only",
+        nodes=[
+            NodeSpec(node_id="only", operator="only", output_field="out"),
+            NodeSpec(node_id="only", operator="only", output_field="other"),
+        ],
+    )
+    with pytest.raises(ValueError, match="重复"):
+        TemplateCatalog().register(template, operators={"only"}, check_cycle=False)
+
+
+def test_catalog_rejects_a_duplicate_output_field() -> None:
+    template = Template(
+        template_id="shape",
+        version="1",
+        entry="left",
+        nodes=[
+            NodeSpec(node_id="left", operator="only", output_field="out"),
+            NodeSpec(node_id="right", operator="only", output_field="out"),
+        ],
+    )
+    with pytest.raises(ValueError, match="端口"):
+        TemplateCatalog().register(template, operators={"only"}, check_cycle=False)
+
+
+def test_catalog_rejects_a_missing_entry() -> None:
+    template = _solo(entry="missing")
+    with pytest.raises(ValueError, match="入口"):
+        TemplateCatalog().register(template, operators={"only"}, check_cycle=False)
+
+
+def test_catalog_rejects_a_missing_dependency() -> None:
+    template = Template(
+        template_id="shape",
+        version="1",
+        entry="only",
+        nodes=[
+            NodeSpec(
+                node_id="only",
+                operator="only",
+                output_field="out",
+                dependencies=["gone"],
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="不存在的节点"):
+        TemplateCatalog().register(template, operators={"only"}, check_cycle=False)
+
+
 def test_catalog_rejects_an_empty_port() -> None:
     catalog = TemplateCatalog()
     template = Template(

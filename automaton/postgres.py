@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import asyncpg
 
-from automaton.errors import InputConflict
+from automaton.errors import InputConflict, LeaseHeld, VersionConflict
 from automaton.models import (
     CONTINUE_AT,
     Approval,
@@ -17,7 +17,14 @@ from automaton.models import (
     RunState,
     input_payload_of,
 )
-from automaton.repository import Affects, RetryStatus, TransactionDepth, kept_nodes, plan_rewind
+from automaton.repository import (
+    Affects,
+    RetryStatus,
+    TransactionDepth,
+    _lease_active,
+    kept_nodes,
+    plan_rewind,
+)
 from automaton.template import Template
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -295,7 +302,7 @@ class PostgresRepository:
             now,
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def release_if_owner(self, run_id: str, version: int, worker_id: str) -> bool:
@@ -370,7 +377,7 @@ class PostgresRepository:
             beat,
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def save_step(
@@ -418,7 +425,7 @@ class PostgresRepository:
             beat,
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def defer(
@@ -446,7 +453,7 @@ class PostgresRepository:
             next_run_at,
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def cancel(self, run_id: str) -> RunRecord:
@@ -487,7 +494,7 @@ class PostgresRepository:
             error,
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def mark_succeeded(self, run_id: str, version: int) -> RunRecord:
@@ -506,7 +513,7 @@ class PostgresRepository:
             version,
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def suspend_human(
@@ -534,7 +541,7 @@ class PostgresRepository:
             message,
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def resume(
@@ -603,7 +610,7 @@ class PostgresRepository:
                 json.dumps([item.model_dump(mode="json") for item in approvals]),
             )
             if row is None:
-                raise RuntimeError(f"版本冲突: {run_id}")
+                raise VersionConflict(run_id)
             return row
 
         return _record(await self._with_connection(write))
@@ -618,6 +625,8 @@ class PostgresRepository:
         require_closure: bool = True,
     ) -> RunRecord:
         current = await self.get_run(run_id)
+        if _lease_active(current, now, self.lease):
+            raise LeaseHeld(run_id)
         updated = plan_rewind(current, template, kept, now, require_closure=require_closure)
         row = await self._fetchrow(
             """
@@ -650,7 +659,7 @@ class PostgresRepository:
             json.dumps(updated.steps),
         )
         if row is None:
-            raise RuntimeError(f"版本冲突: {run_id}")
+            raise VersionConflict(run_id)
         return _record(row)
 
     async def rewind_from(

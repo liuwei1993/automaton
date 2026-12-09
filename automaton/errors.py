@@ -46,6 +46,22 @@ class InputConflict(Exception):
         self.run_id = run_id
 
 
+class LeaseHeld(Exception):
+    """租约还有效，不能改这条 Run。"""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(run_id)
+        self.run_id = run_id
+
+
+class VersionConflict(RuntimeError):
+    """写入时版本已经变了。"""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(f"版本冲突: {run_id}")
+        self.run_id = run_id
+
+
 class LeaseLost(Exception):
     """本轮已不能证明自己还持有租约。不落盘。"""
 

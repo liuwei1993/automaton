@@ -18,6 +18,7 @@ from automaton.errors import (
     LeaseLost,
     RunCancelled,
     TerminalFailure,
+    VersionConflict,
 )
 from automaton.models import NodeOutput, OperatorContext, RunRecord, RunState
 from automaton.repository import RetryStatus
@@ -211,9 +212,7 @@ def _with_port(state: RunState, field: str, ref: str) -> RunState:
 async def _apply(repo: SupportsKernel, run_id: str, awaitable: Awaitable[RunRecord]) -> RunRecord:
     try:
         record = await awaitable
-    except RuntimeError as exc:
-        if "版本冲突" not in str(exc):
-            raise
+    except VersionConflict:
         record = await repo.get_run(run_id)
         if record.status != "cancelled":
             raise
