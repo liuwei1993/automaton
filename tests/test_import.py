@@ -23,6 +23,7 @@ def test_public_names_import_from_the_package() -> None:
         "OperatorContext",
         "PostgresRepository",
         "RunCancelled",
+        "RunHooks",
         "Template",
         "TemplateCatalog",
         "TerminalFailure",

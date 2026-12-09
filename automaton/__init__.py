@@ -15,7 +15,7 @@ from automaton.errors import (
 from automaton.models import NodeOutput, OperatorContext
 from automaton.repository import ClaimResult, MemoryRepository
 from automaton.template import NodeSpec, Template
-from automaton.worker import advance_once
+from automaton.worker import RunHooks, advance_once
 
 __all__ = [
     "ClaimResult",
@@ -31,6 +31,7 @@ __all__ = [
     "OperatorContext",
     "PostgresRepository",
     "RunCancelled",
+    "RunHooks",
     "Template",
     "TemplateCatalog",
     "TerminalFailure",

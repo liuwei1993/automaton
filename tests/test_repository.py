@@ -7,6 +7,7 @@ from automaton.errors import InputConflict, LeaseHeld, VersionConflict
 from automaton.models import CONTINUE_AT
 from automaton.repository import MemoryRepository
 from tests.graphs import CHAIN, GATE
+from tests.repository_cases import run_repository_contract
 from tests.sample import NOW, INPUT
 
 
@@ -303,6 +304,10 @@ async def test_concurrent_claim_next_takes_the_run_once(repo: MemoryRepository) 
     assert claimed[0].run_id == "run-1"
     stored = await repo.get_run("run-1")
     assert stored.worker_id == claimed[0].worker_id
+
+
+async def test_memory_repository_matches_the_shared_contract(repo: MemoryRepository) -> None:
+    await run_repository_contract(repo)
 
 
 async def test_delete_run_removes_its_artifacts(repo: MemoryRepository) -> None:

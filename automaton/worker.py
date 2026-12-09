@@ -28,6 +28,19 @@ from automaton.template import NodeSpec, Template
 
 MAX_ATTEMPTS = 3
 Operator = Callable[[OperatorContext], Awaitable[dict | NodeOutput]]
+
+
+class RunHooks:
+    """应用自己打点。默认什么都不做。"""
+
+    async def on_node_finished(self, record: RunRecord, node_id: str) -> None:
+        return None
+
+    async def on_lease_lost(self, run_id: str, released: bool) -> None:
+        return None
+
+    async def on_persist_error(self, run_id: str, error: BaseException) -> None:
+        return None
 OutcomeKind = Literal["ok", "hitl", "err", "terminal", "cancelled"]
 Clock = Callable[[], datetime]
 Delay = Callable[[int], timedelta]
@@ -232,12 +245,17 @@ async def advance_once(
     run_id: str | None = None,
     heartbeat_interval: float = 10,
     retry_delay: Delay | None = None,
+    hooks: RunHooks | None = None,
+    max_parallel: int | None = None,
 ) -> RunRecord | None:
     """领取并推进当前就绪集。重复节点一次只提交下一项。"""
     if repo.in_transaction:
         raise RuntimeError("领取前不应处于仓库事务中")
     if heartbeat_interval <= 0 or heartbeat_interval * 2 >= repo.lease.total_seconds():
         raise HeartbeatIntervalError(heartbeat_interval, repo.lease)
+    if max_parallel is not None and max_parallel < 1:
+        raise ValueError("max_parallel 必须是正整数")
+    observer = hooks or RunHooks()
     schedule = clock or (lambda: datetime.now(timezone.utc))
     delay = retry_delay or _default_retry_delay
     catalog = _catalog_of(source)
@@ -339,6 +357,7 @@ async def advance_once(
 
         stop = asyncio.Event()
         lease_transport = False
+        gate = asyncio.Semaphore(max_parallel) if max_parallel is not None else None
 
         async def run_one(node: NodeSpec) -> _Outcome:
             call = repeat_calls.get(node.node_id)
@@ -371,17 +390,20 @@ async def advance_once(
                     if field not in visible:
                         continue
                     loaded[field] = await repo.get_artifact(ref)
-                raw = await operators[node.operator](
-                    OperatorContext(
-                        node_id=node.node_id,
-                        index=index,
-                        item=item,
-                        previous=previous,
-                        input_payload=claimed.state.input_payload,
-                        ports=loaded,
-                        stop=stop,
-                    )
+                context = OperatorContext(
+                    node_id=node.node_id,
+                    index=index,
+                    item=item,
+                    previous=previous,
+                    input_payload=claimed.state.input_payload,
+                    ports=loaded,
+                    stop=stop,
                 )
+                if gate is None:
+                    raw = await operators[node.operator](context)
+                else:
+                    async with gate:
+                        raw = await operators[node.operator](context)
             except RunCancelled as exc:
                 return _Outcome("cancelled", node, None, attempt, exc, attempt_key=attempt_key)
             except TerminalFailure as exc:
@@ -467,10 +489,16 @@ async def advance_once(
         state = claimed.state
         record = claimed
 
-        async def _store(awaitable: Awaitable[RunRecord]) -> RunRecord | None:
+        async def _store(
+            awaitable: Awaitable[RunRecord],
+            *,
+            finished_node: str | None = None,
+        ) -> RunRecord | None:
             stored = await _apply(repo, claimed.run_id, awaitable)
             if stored.status == "cancelled":
                 return stored
+            if finished_node is not None:
+                await observer.on_node_finished(stored, finished_node)
             return stored
 
         for index, item in enumerate(successes):
@@ -500,7 +528,8 @@ async def advance_once(
                         current_node=current_node,
                         finished=finished,
                         release=release,
-                    )
+                    ),
+                    finished_node=item.node.node_id,
                 )
                 if stored is None or stored.status == "cancelled":
                     return stored
@@ -524,7 +553,8 @@ async def advance_once(
                         current_node=current_node,
                         finished=finished,
                         release=release,
-                    )
+                    ),
+                    finished_node=item.node.node_id,
                 )
                 if stored is None or stored.status == "cancelled":
                     return stored
@@ -571,7 +601,8 @@ async def advance_once(
                         current_node=current_node,
                         finished=finished,
                         release=release,
-                    )
+                    ),
+                    finished_node=item.node.node_id,
                 )
                 if stored is None or stored.status == "cancelled":
                     return stored
@@ -595,7 +626,8 @@ async def advance_once(
                     current_node=current_node,
                     finished=finished,
                     release=release,
-                )
+                ),
+                finished_node=item.node.node_id,
             )
             if stored is None or stored.status == "cancelled":
                 return stored
@@ -650,9 +682,15 @@ async def advance_once(
             )
         return record
     except LeaseLost as exc:
-        if exc.released:
-            await repo.release_if_owner(claimed.run_id, version, worker_id)
+        try:
+            await observer.on_lease_lost(exc.run_id, exc.released)
+        finally:
+            if exc.released:
+                await repo.release_if_owner(claimed.run_id, version, worker_id)
         raise
-    except Exception:
-        await repo.release_if_owner(claimed.run_id, version, worker_id)
+    except Exception as exc:
+        try:
+            await observer.on_persist_error(claimed.run_id, exc)
+        finally:
+            await repo.release_if_owner(claimed.run_id, version, worker_id)
         raise

@@ -15,7 +15,7 @@ from automaton.models import NodeOutput, OperatorContext
 from automaton.repository import MemoryRepository
 from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN, PARALLEL_JOIN
-from automaton.worker import MAX_ATTEMPTS, advance_once
+from automaton.worker import MAX_ATTEMPTS, RunHooks, advance_once
 from tests.sample import NOW, INPUT
 
 
@@ -204,6 +204,12 @@ async def test_heartbeat_transport_failure_releases_without_persisting(monkeypat
         raise RuntimeError("heartbeat down")
 
     repo.heartbeat = boom  # type: ignore[method-assign]
+    lost: list[tuple[str, bool]] = []
+
+    class Spy(RunHooks):
+        async def on_lease_lost(self, run_id: str, released: bool) -> None:
+            lost.append((run_id, released))
+
     with pytest.raises(LeaseLost) as caught:
         await advance_once(
             repo,
@@ -212,9 +218,11 @@ async def test_heartbeat_transport_failure_releases_without_persisting(monkeypat
             "worker-a",
             NOW,
             heartbeat_interval=4,
+            hooks=Spy(),
         )
 
     assert slept[0] == 4
+    assert lost == [("run-1", True)]
     assert caught.value.released is True
     assert caught.value.run_id == "run-1"
     stored = await repo.get_run("run-1")
@@ -298,6 +306,81 @@ async def test_persist_error_releases_the_lease_and_keeps_earlier_nodes() -> Non
     assert set(stored.outputs) == {"left"}
     artifact = await repo.get_artifact(stored.outputs["left"])
     assert artifact == {"side": "left"}
+
+
+async def test_hooks_observe_a_finished_node_and_a_persist_error() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+    calls = {"n": 0}
+    original = repo.put_artifact
+
+    class Spy(RunHooks):
+        def __init__(self) -> None:
+            self.finished: list[str] = []
+            self.errors: list[BaseException] = []
+
+        async def on_node_finished(self, record, node_id: str) -> None:
+            self.finished.append(node_id)
+
+        async def on_persist_error(self, run_id: str, error: BaseException) -> None:
+            self.errors.append(error)
+
+    async def flaky(payload: dict, run_id: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("disk full")
+        return await original(payload, run_id)
+
+    repo.put_artifact = flaky  # type: ignore[method-assign]
+    spy = Spy()
+
+    async def left(ctx: OperatorContext) -> dict:
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        return {"side": "right"}
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        await advance_once(
+            repo,
+            PARALLEL_JOIN,
+            {"left": left, "right": right},
+            "worker-a",
+            NOW,
+            hooks=spy,
+        )
+    assert spy.finished == ["left"]
+    assert len(spy.errors) == 1
+    assert str(spy.errors[0]) == "disk full"
+
+
+async def test_max_parallel_runs_ready_nodes_one_at_a_time() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+    order: list[str] = []
+
+    async def left(ctx: OperatorContext) -> dict:
+        order.append("left-start")
+        await asyncio.sleep(0)
+        order.append("left-end")
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        order.append("right-start")
+        order.append("right-end")
+        return {"side": "right"}
+
+    done = await advance_once(
+        repo,
+        PARALLEL_JOIN,
+        {"left": left, "right": right},
+        "worker-a",
+        NOW,
+        max_parallel=1,
+    )
+    assert done is not None
+    assert set(done.outputs) == {"left", "right"}
+    assert order == ["left-start", "left-end", "right-start", "right-end"]
 
 
 async def test_heartbeat_uses_the_schedule_clock(monkeypatch) -> None:

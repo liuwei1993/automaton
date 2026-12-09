@@ -38,6 +38,7 @@ class PostgresRepository:
         self.lease = lease
         self._tx = TransactionDepth()
         self._pool: asyncpg.Pool | None = None
+        self._artifact_cache: dict[str, tuple[str | None, dict]] = {}
 
     @property
     def in_transaction(self) -> bool:
@@ -61,6 +62,7 @@ class PostgresRepository:
             await conn.execute("DELETE FROM kernel_runs WHERE run_id = $1", run_id)
 
         await self._with_connection(write)
+        self._forget_run_artifacts(run_id)
 
     async def create_run(
         self,
@@ -128,19 +130,34 @@ class PostgresRepository:
             json.dumps(payload),
             run_id,
         )
+        self._remember_artifact(artifact_id, run_id, payload)
         return artifact_id
 
     async def get_artifact(self, artifact_id: str) -> dict:
+        cached = self._artifact_cache.get(artifact_id)
+        if cached is not None:
+            return dict(cached[1])
         row = await self._fetchrow(
-            "SELECT payload FROM kernel_artifacts WHERE artifact_id = $1",
+            "SELECT payload, run_id FROM kernel_artifacts WHERE artifact_id = $1",
             artifact_id,
         )
         if row is None:
             raise KeyError(artifact_id)
         payload = row["payload"]
         if isinstance(payload, str):
-            return json.loads(payload)
+            payload = json.loads(payload)
+        else:
+            payload = dict(payload)
+        self._remember_artifact(artifact_id, row["run_id"], payload)
         return dict(payload)
+
+    def _remember_artifact(self, artifact_id: str, run_id: str | None, payload: dict) -> None:
+        self._artifact_cache[artifact_id] = (run_id, dict(payload))
+
+    def _forget_run_artifacts(self, run_id: str) -> None:
+        self._artifact_cache = {
+            key: value for key, value in self._artifact_cache.items() if value[0] != run_id
+        }
 
     async def expire_lease(self, run_id: str, heartbeat_at: datetime) -> None:
         await self._execute(

@@ -7,6 +7,7 @@ from automaton.models import OperatorContext
 from automaton.postgres import PostgresRepository
 from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN
+from tests.repository_cases import run_repository_contract
 from automaton.worker import advance_once
 from tests.sample import NOW, INPUT
 
@@ -221,6 +222,16 @@ async def test_postgres_cancel_is_not_claimed() -> None:
         ) is None
     finally:
         await repo.delete_run("run-cancel")
+        await repo.close()
+
+
+async def test_postgres_repository_matches_the_shared_contract() -> None:
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
+    await repo.connect()
+    await repo.ensure_schema()
+    try:
+        await run_repository_contract(repo)
+    finally:
         await repo.close()
 
 
