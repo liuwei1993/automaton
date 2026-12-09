@@ -1,6 +1,7 @@
 """控制面记录。不含业务字段。"""
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -81,3 +82,11 @@ def input_payload_of(value: object) -> dict[str, Any]:
     if isinstance(value, dict):
         return dict(value)
     raise TypeError("输入必须是字典或 Pydantic 模型")
+
+
+def stored_input(value: object) -> dict[str, Any]:
+    """按入库 JSON 比较。datetime 之类会变成两边相同的文本。"""
+    payload = input_payload_of(value)
+    encoded = RunState(input_payload=payload).model_dump_json()
+    loaded = json.loads(encoded)
+    return loaded["input_payload"]

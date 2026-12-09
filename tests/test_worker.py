@@ -308,6 +308,69 @@ async def test_persist_error_releases_the_lease_and_keeps_earlier_nodes() -> Non
     assert artifact == {"side": "left"}
 
 
+async def test_terminal_failure_keeps_the_lease_when_the_clock_moves_past_it() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+    later = NOW + timedelta(seconds=40)
+    stolen: list[object] = []
+
+    class Probe(RunHooks):
+        async def on_node_finished(self, record, node_id: str) -> None:
+            stolen.append(await repo.claim_next("worker-b", later))
+
+    async def left(ctx: OperatorContext) -> dict:
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        raise TerminalFailure("right removed")
+
+    failed = await advance_once(
+        repo,
+        PARALLEL_JOIN,
+        {"left": left, "right": right},
+        "worker-a",
+        NOW,
+        clock=lambda: later,
+        hooks=Probe(),
+    )
+    assert stolen == [None]
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.last_error == "right removed"
+    assert "left" in failed.outputs
+    assert failed.worker_id is None
+
+
+async def test_failing_finish_hook_releases_the_checkpoint_version() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)
+
+    class Boom(RunHooks):
+        async def on_node_finished(self, record, node_id: str) -> None:
+            raise RuntimeError("hook down")
+
+    async def left(ctx: OperatorContext) -> dict:
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        return {"side": "right"}
+
+    with pytest.raises(RuntimeError, match="hook down"):
+        await advance_once(
+            repo,
+            PARALLEL_JOIN,
+            {"left": left, "right": right},
+            "worker-a",
+            NOW,
+            hooks=Boom(),
+        )
+    stored = await repo.get_run("run-1")
+    assert stored.status == "pending"
+    assert stored.worker_id is None
+    assert "left" in stored.outputs
+    assert "right" not in stored.outputs
+
+
 async def test_hooks_observe_a_finished_node_and_a_persist_error() -> None:
     repo = MemoryRepository()
     await repo.create_run("run-1", PARALLEL_JOIN, INPUT, NOW)

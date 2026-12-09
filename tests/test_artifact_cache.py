@@ -7,16 +7,16 @@ async def test_artifact_reads_hit_the_process_cache() -> None:
 
     async def fetchrow(sql: str, *args: object):
         calls["n"] += 1
-        return {"payload": {"n": 1}, "run_id": "run-1"}
+        return {"payload": {"items": [{"n": 1}]}, "run_id": "run-1"}
 
     repo._fetchrow = fetchrow  # type: ignore[method-assign]
     first = await repo.get_artifact("artifact-1")
     second = await repo.get_artifact("artifact-1")
-    assert first == {"n": 1}
-    assert second == {"n": 1}
+    assert first == {"items": [{"n": 1}]}
+    assert second == {"items": [{"n": 1}]}
     assert calls["n"] == 1
-    first["n"] = 9
-    assert (await repo.get_artifact("artifact-1"))["n"] == 1
+    first["items"][0]["n"] = 9
+    assert (await repo.get_artifact("artifact-1"))["items"][0]["n"] == 1
 
 
 async def test_delete_run_drops_cached_artifacts() -> None:

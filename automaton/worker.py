@@ -111,6 +111,8 @@ class SupportsKernel(Protocol):
 
     async def cancel(self, run_id: str) -> RunRecord: ...
 
+    async def cancel_owned(self, run_id: str, version: int, worker_id: str) -> RunRecord: ...
+
     async def schedule_retry(
         self,
         run_id: str,
@@ -270,6 +272,7 @@ async def advance_once(
             raise NotClaimed(outcome.status, outcome.record)
         claimed = outcome.record
     version = claimed.version
+    pulse: asyncio.Task[None] | None = None
     try:
         template = catalog.get(claimed.template_id, claimed.template_version)
         completed = set(claimed.outputs)
@@ -432,10 +435,11 @@ async def advance_once(
                 nonlocal lease_transport
                 while True:
                     await asyncio.sleep(heartbeat_interval)
+                    sent = version
                     try:
                         owned = await repo.heartbeat(
                             claimed.run_id,
-                            claimed.version,
+                            sent,
                             worker_id,
                             schedule(),
                         )
@@ -446,9 +450,12 @@ async def advance_once(
                         lease_transport = True
                         stop.set()
                         return
-                    if not owned:
-                        stop.set()
-                        return
+                    if owned:
+                        continue
+                    if version != sent:
+                        continue
+                    stop.set()
+                    return
 
             operator_tasks = [asyncio.create_task(run_one(node)) for node in to_run]
             stop_task = asyncio.create_task(stop.wait())
@@ -468,10 +475,7 @@ async def advance_once(
                 else:
                     results.extend(task.result() for task in operator_tasks)
             finally:
-                pulse.cancel()
                 stop_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await pulse
                 with contextlib.suppress(asyncio.CancelledError):
                     await stop_task
             if stop.is_set():
@@ -489,19 +493,27 @@ async def advance_once(
         state = claimed.state
         record = claimed
 
+        def raise_if_lost() -> None:
+            if stop.is_set():
+                raise LeaseLost(claimed.run_id, released=lease_transport)
+
         async def _store(
             awaitable: Awaitable[RunRecord],
             *,
             finished_node: str | None = None,
         ) -> RunRecord | None:
+            nonlocal version, record
             stored = await _apply(repo, claimed.run_id, awaitable)
             if stored.status == "cancelled":
                 return stored
+            version = stored.version
+            record = stored
             if finished_node is not None:
                 await observer.on_node_finished(stored, finished_node)
             return stored
 
         for index, item in enumerate(successes):
+            raise_if_lost()
             if repo.in_transaction:
                 raise RuntimeError("落盘前算子事务必须已经结束")
             release = (
@@ -524,7 +536,7 @@ async def advance_once(
                         output_ref=ref,
                         state=state,
                         attempt=item.attempt,
-                        now=now,
+                        now=schedule(),
                         current_node=current_node,
                         finished=finished,
                         release=release,
@@ -549,7 +561,7 @@ async def advance_once(
                         output_ref=ref,
                         state=state,
                         attempt=item.attempt,
-                        now=now,
+                        now=schedule(),
                         current_node=current_node,
                         finished=finished,
                         release=release,
@@ -597,7 +609,7 @@ async def advance_once(
                         output_ref=ref,
                         state=state,
                         attempt=item.attempt,
-                        now=now,
+                        now=schedule(),
                         current_node=current_node,
                         finished=finished,
                         release=release,
@@ -622,7 +634,7 @@ async def advance_once(
                     output_ref=ref,
                     state=state,
                     attempt=item.attempt,
-                    now=now,
+                    now=schedule(),
                     current_node=current_node,
                     finished=finished,
                     release=release,
@@ -635,8 +647,14 @@ async def advance_once(
             record = stored
 
         if cancelled:
-            return await repo.cancel(claimed.run_id)
+            raise_if_lost()
+            return await _apply(
+                repo,
+                claimed.run_id,
+                repo.cancel_owned(claimed.run_id, version, worker_id),
+            )
         if terminals:
+            raise_if_lost()
             assert terminals[0].error is not None
             return await _apply(
                 repo,
@@ -694,3 +712,8 @@ async def advance_once(
         finally:
             await repo.release_if_owner(claimed.run_id, version, worker_id)
         raise
+    finally:
+        if pulse is not None:
+            pulse.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pulse

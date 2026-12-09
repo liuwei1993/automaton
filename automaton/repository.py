@@ -15,7 +15,7 @@ from automaton.models import (
     RewindRevision,
     RunRecord,
     RunState,
-    input_payload_of,
+    stored_input,
 )
 from automaton.template import Template
 
@@ -117,7 +117,7 @@ class MemoryRepository:
         input: object,
         now: datetime,
     ) -> RunRecord:
-        payload = input_payload_of(input)
+        payload = stored_input(input)
         existing = self._runs.get(run_id)
         if existing is not None:
             if (
@@ -380,6 +380,21 @@ class MemoryRepository:
             self._exit_tx()
 
     @_exclusive
+    async def cancel_owned(self, run_id: str, version: int, worker_id: str) -> RunRecord:
+        self._enter_tx()
+        try:
+            run = self._locked(run_id, version)
+            if run.worker_id != worker_id or run.status != "running":
+                raise VersionConflict(run_id)
+            run.status = "cancelled"
+            run.worker_id = None
+            run.heartbeat_at = None
+            run.version += 1
+            return run.model_copy(deep=True)
+        finally:
+            self._exit_tx()
+
+    @_exclusive
     async def cancel(self, run_id: str) -> RunRecord:
         self._enter_tx()
         try:
@@ -472,6 +487,7 @@ class MemoryRepository:
             if node is not None and node.kind == "human":
                 ref = uuid4().hex
                 self._artifacts[ref] = {"outcome": "allowed", "node_id": node.node_id}
+                self._artifact_runs[ref] = run_id
                 run.outputs[node.node_id] = ref
                 ports = dict(run.state.ports)
                 ports[node.output_field] = ref

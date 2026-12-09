@@ -1,5 +1,6 @@
 """PostgreSQL 仓库。每次 claim、complete、schedule_retry 使用各自的事务。"""
 
+import copy
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from automaton.models import (
     RewindRevision,
     RunRecord,
     RunState,
-    input_payload_of,
+    stored_input,
 )
 from automaton.repository import (
     Affects,
@@ -71,7 +72,7 @@ class PostgresRepository:
         input: object,
         now: datetime,
     ) -> RunRecord:
-        payload = input_payload_of(input)
+        payload = stored_input(input)
         record = RunRecord(
             run_id=run_id,
             template_id=template.template_id,
@@ -136,7 +137,7 @@ class PostgresRepository:
     async def get_artifact(self, artifact_id: str) -> dict:
         cached = self._artifact_cache.get(artifact_id)
         if cached is not None:
-            return dict(cached[1])
+            return copy.deepcopy(cached[1])
         row = await self._fetchrow(
             "SELECT payload, run_id FROM kernel_artifacts WHERE artifact_id = $1",
             artifact_id,
@@ -149,10 +150,10 @@ class PostgresRepository:
         else:
             payload = dict(payload)
         self._remember_artifact(artifact_id, row["run_id"], payload)
-        return dict(payload)
+        return copy.deepcopy(payload)
 
     def _remember_artifact(self, artifact_id: str, run_id: str | None, payload: dict) -> None:
-        self._artifact_cache[artifact_id] = (run_id, dict(payload))
+        self._artifact_cache[artifact_id] = (run_id, copy.deepcopy(payload))
 
     def _forget_run_artifacts(self, run_id: str) -> None:
         self._artifact_cache = {
@@ -478,6 +479,25 @@ class PostgresRepository:
             version,
             error,
             next_run_at,
+        )
+        if row is None:
+            raise VersionConflict(run_id)
+        return _record(row)
+
+    async def cancel_owned(self, run_id: str, version: int, worker_id: str) -> RunRecord:
+        row = await self._fetchrow(
+            """
+            UPDATE kernel_runs
+            SET status = 'cancelled',
+                worker_id = NULL,
+                heartbeat_at = NULL,
+                version = version + 1
+            WHERE run_id = $1 AND version = $2 AND worker_id = $3 AND status = 'running'
+            RETURNING *
+            """,
+            run_id,
+            version,
+            worker_id,
         )
         if row is None:
             raise VersionConflict(run_id)

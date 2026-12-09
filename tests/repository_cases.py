@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 
 from automaton.errors import InputConflict, LeaseHeld, VersionConflict
-from tests.graphs import CHAIN
+from tests.graphs import CHAIN, GATE
 from tests.sample import INPUT, NOW
 
 
@@ -18,6 +18,9 @@ async def run_repository_contract(repo) -> None:
     await _version_conflict(repo)
     await _release_if_owner(repo)
     await _delete_run_removes_artifacts(repo)
+    await _same_clock_value_can_be_created_twice(repo)
+    await _delete_run_removes_human_approval(repo)
+    await _cancel_owned_leaves_the_new_owner(repo)
 
 
 async def _input_conflict(repo) -> None:
@@ -117,6 +120,55 @@ async def _release_if_owner(repo) -> None:
         assert stored.status == "pending"
         assert stored.worker_id is None
         assert await repo.release_if_owner(run_id, stored.version, "worker-a") is False
+    finally:
+        await repo.delete_run(run_id)
+
+
+async def _same_clock_value_can_be_created_twice(repo) -> None:
+    run_id = "contract-clock"
+    payload = {"at": NOW}
+    try:
+        created = await repo.create_run(run_id, CHAIN, payload, NOW)
+        again = await repo.create_run(run_id, CHAIN, {"at": NOW}, NOW)
+        assert again.version == created.version
+        assert again.state.input_payload == created.state.input_payload
+    finally:
+        await repo.delete_run(run_id)
+
+
+async def _delete_run_removes_human_approval(repo) -> None:
+    run_id = "contract-human"
+    try:
+        await repo.create_run(run_id, GATE, INPUT, NOW)
+        claimed = await repo.claim_next("worker-a", NOW)
+        assert claimed is not None
+        waiting = await repo.suspend_human(run_id, claimed.version, "review", "请确认")
+        assert waiting.status == "waiting_human"
+        resumed = await repo.resume(run_id, NOW, GATE)
+        ref = resumed.outputs["review"]
+        await repo.delete_run(run_id)
+        with pytest.raises(KeyError):
+            await repo.get_artifact(ref)
+    finally:
+        await repo.delete_run(run_id)
+
+
+async def _cancel_owned_leaves_the_new_owner(repo) -> None:
+    run_id = "contract-cancel-owned"
+    try:
+        await repo.create_run(run_id, CHAIN, INPUT, NOW)
+        claimed = await repo.claim_next("worker-a", NOW)
+        assert claimed is not None
+        await repo.expire_lease(run_id, NOW - timedelta(seconds=31))
+        stolen = await repo.claim_next("worker-b", NOW)
+        assert stolen is not None
+        assert stolen.worker_id == "worker-b"
+        with pytest.raises(VersionConflict):
+            await repo.cancel_owned(run_id, claimed.version, "worker-a")
+        stored = await repo.get_run(run_id)
+        assert stored.status == "running"
+        assert stored.worker_id == "worker-b"
+        assert stored.version == stolen.version
     finally:
         await repo.delete_run(run_id)
 
