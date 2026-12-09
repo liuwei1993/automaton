@@ -269,11 +269,11 @@ async def test_persist_error_releases_the_lease_and_keeps_earlier_nodes() -> Non
     calls = {"n": 0}
     original = repo.put_artifact
 
-    async def flaky(payload: dict) -> str:
+    async def flaky(payload: dict, run_id: str) -> str:
         calls["n"] += 1
         if calls["n"] == 2:
             raise RuntimeError("disk full")
-        return await original(payload)
+        return await original(payload, run_id)
 
     repo.put_artifact = flaky  # type: ignore[method-assign]
 

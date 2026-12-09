@@ -56,9 +56,11 @@ class PostgresRepository:
             await conn.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
 
     async def delete_run(self, run_id: str) -> None:
-        assert self._pool is not None
-        async with self._pool.acquire() as conn:
+        async def write(conn: asyncpg.Connection) -> None:
+            await conn.execute("DELETE FROM kernel_artifacts WHERE run_id = $1", run_id)
             await conn.execute("DELETE FROM kernel_runs WHERE run_id = $1", run_id)
+
+        await self._with_connection(write)
 
     async def create_run(
         self,
@@ -115,12 +117,16 @@ class PostgresRepository:
             raise KeyError(run_id)
         return _record(row)
 
-    async def put_artifact(self, payload: dict) -> str:
+    async def put_artifact(self, payload: dict, run_id: str) -> str:
         artifact_id = uuid4().hex
         await self._execute(
-            "INSERT INTO kernel_artifacts (artifact_id, payload) VALUES ($1, $2::jsonb)",
+            """
+            INSERT INTO kernel_artifacts (artifact_id, payload, run_id)
+            VALUES ($1, $2::jsonb, $3)
+            """,
             artifact_id,
             json.dumps(payload),
+            run_id,
         )
         return artifact_id
 
@@ -585,9 +591,13 @@ class PostgresRepository:
         async def write(conn: asyncpg.Connection) -> asyncpg.Record | None:
             if artifact_id is not None:
                 await conn.execute(
-                    "INSERT INTO kernel_artifacts (artifact_id, payload) VALUES ($1, $2::jsonb)",
+                    """
+                    INSERT INTO kernel_artifacts (artifact_id, payload, run_id)
+                    VALUES ($1, $2::jsonb, $3)
+                    """,
                     artifact_id,
                     json.dumps(artifact_payload),
+                    run_id,
                 )
             row = await conn.fetchrow(
                 """

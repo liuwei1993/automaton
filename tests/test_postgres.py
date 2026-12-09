@@ -130,7 +130,7 @@ async def test_postgres_marks_a_finished_run_succeeded() -> None:
         nodes = list(CHAIN.nodes)
         record = claimed
         for index, node in enumerate(nodes):
-            ref = await repo.put_artifact({"node": node.node_id})
+            ref = await repo.put_artifact({"node": node.node_id}, "run-done")
             ports = dict(state.ports)
             ports[node.output_field] = ref
             state = state.model_copy(update={"ports": ports})
@@ -221,4 +221,33 @@ async def test_postgres_cancel_is_not_claimed() -> None:
         ) is None
     finally:
         await repo.delete_run("run-cancel")
+        await repo.close()
+
+
+async def test_postgres_delete_run_removes_artifacts_and_exposes_schema() -> None:
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
+    await repo.connect()
+    await repo.ensure_schema()
+    try:
+        await repo.delete_run("run-schema")
+        await repo.create_run("run-schema", CHAIN, INPUT, NOW)
+        ref = await repo.put_artifact({"n": 1}, "run-schema")
+        assert repo._pool is not None
+        async with repo._pool.acquire() as conn:
+            version = await conn.fetchval("SELECT max(version) FROM kernel_meta")
+            indexes = await conn.fetch(
+                "SELECT indexname FROM pg_indexes WHERE tablename = 'kernel_runs'"
+            )
+        assert version == 1
+        assert "idx_kernel_runs_worker" in {row["indexname"] for row in indexes}
+        await repo.delete_run("run-schema")
+        with pytest.raises(KeyError):
+            await repo.get_run("run-schema")
+        async with repo._pool.acquire() as conn:
+            left = await conn.fetchval(
+                "SELECT count(*) FROM kernel_artifacts WHERE artifact_id = $1",
+                ref,
+            )
+        assert left == 0
+    finally:
         await repo.close()

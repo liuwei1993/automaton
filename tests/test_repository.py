@@ -28,7 +28,7 @@ async def test_complete_node_stores_ref_and_advances(repo: MemoryRepository) -> 
     assert claimed.version == 2
     assert repo.in_transaction is False
 
-    ref = await repo.put_artifact({"query": "asthma"})
+    ref = await repo.put_artifact({"query": "asthma"}, "run-1")
     state = claimed.state.model_copy(update={"ports": {"query_ref": ref}})
     done = await repo.complete_node(
         run_id="run-1",
@@ -176,7 +176,7 @@ async def test_unfinished_run_is_claimed_before_a_later_one(repo: MemoryReposito
     await repo.create_run("run-old", CHAIN, INPUT, NOW)
     claimed = await repo.claim_next("worker-a", NOW)
     assert claimed is not None
-    ref = await repo.put_artifact({"query": "asthma"})
+    ref = await repo.put_artifact({"query": "asthma"}, "run-old")
     done = await repo.complete_node(
         run_id="run-old",
         version=claimed.version,
@@ -303,6 +303,18 @@ async def test_concurrent_claim_next_takes_the_run_once(repo: MemoryRepository) 
     assert claimed[0].run_id == "run-1"
     stored = await repo.get_run("run-1")
     assert stored.worker_id == claimed[0].worker_id
+
+
+async def test_delete_run_removes_its_artifacts(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    ref = await repo.put_artifact({"query": "asthma"}, "run-1")
+    other = await repo.put_artifact({"query": "kept"}, "run-2")
+    await repo.delete_run("run-1")
+    with pytest.raises(KeyError):
+        await repo.get_run("run-1")
+    with pytest.raises(KeyError):
+        await repo.get_artifact(ref)
+    assert await repo.get_artifact(other) == {"query": "kept"}
 
 
 async def test_heartbeat_reports_ownership(repo: MemoryRepository) -> None:

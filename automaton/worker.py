@@ -56,7 +56,7 @@ class SupportsKernel(Protocol):
 
     async def get_run(self, run_id: str) -> RunRecord: ...
 
-    async def put_artifact(self, payload: dict) -> str: ...
+    async def put_artifact(self, payload: dict, run_id: str) -> str: ...
 
     async def get_artifact(self, artifact_id: str) -> dict: ...
 
@@ -484,7 +484,7 @@ async def advance_once(
                 and not terminals
             )
             if item.finish_repeat and item.empty_repeat:
-                ref = await repo.put_artifact({"items": []})
+                ref = await repo.put_artifact({"items": []}, claimed.run_id)
                 state = _with_port(state, item.node.output_field, ref)
                 completed.add(item.node.node_id)
                 current_node, finished = _cursor(template, completed, item.node.node_id)
@@ -508,7 +508,7 @@ async def advance_once(
                 record = stored
                 continue
             if item.finish_repeat and item.step_already_saved:
-                ref = await repo.put_artifact({"items": list(item.previous or [])})
+                ref = await repo.put_artifact({"items": list(item.previous or [])}, claimed.run_id)
                 state = _with_port(state, item.node.output_field, ref)
                 completed.add(item.node.node_id)
                 current_node, finished = _cursor(template, completed, item.node.node_id)
@@ -533,7 +533,7 @@ async def advance_once(
                 continue
             if item.node.repeat_over:
                 assert item.payload is not None
-                step_ref = await repo.put_artifact(item.payload)
+                step_ref = await repo.put_artifact(item.payload, claimed.run_id)
                 stored = await _store(
                     repo.save_step(
                         claimed.run_id,
@@ -552,7 +552,10 @@ async def advance_once(
                 record = stored
                 if not item.finish_repeat:
                     continue
-                ref = await repo.put_artifact({"items": [*(item.previous or []), item.payload]})
+                ref = await repo.put_artifact(
+                    {"items": [*(item.previous or []), item.payload]},
+                    claimed.run_id,
+                )
                 state = _with_port(state, item.node.output_field, ref)
                 completed.add(item.node.node_id)
                 current_node, finished = _cursor(template, completed, item.node.node_id)
@@ -576,7 +579,7 @@ async def advance_once(
                 record = stored
                 continue
             assert item.payload is not None
-            ref = await repo.put_artifact(item.payload)
+            ref = await repo.put_artifact(item.payload, claimed.run_id)
             state = _with_port(state, item.node.output_field, ref)
             completed.add(item.node.node_id)
             current_node, finished = _cursor(template, completed, item.node.node_id)

@@ -97,6 +97,7 @@ class MemoryRepository:
         self._tx = TransactionDepth()
         self._runs: dict[str, RunRecord] = {}
         self._artifacts: dict[str, dict] = {}
+        self._artifact_runs: dict[str, str] = {}
 
     @property
     def in_transaction(self) -> bool:
@@ -143,10 +144,19 @@ class MemoryRepository:
     async def get_run(self, run_id: str) -> RunRecord:
         return self._runs[run_id].model_copy(deep=True)
 
-    async def put_artifact(self, payload: dict) -> str:
+    async def put_artifact(self, payload: dict, run_id: str) -> str:
         artifact_id = uuid4().hex
         self._artifacts[artifact_id] = payload
+        self._artifact_runs[artifact_id] = run_id
         return artifact_id
+
+    @_exclusive
+    async def delete_run(self, run_id: str) -> None:
+        self._runs.pop(run_id, None)
+        owned = [key for key, owner in self._artifact_runs.items() if owner == run_id]
+        for key in owned:
+            self._artifacts.pop(key, None)
+            self._artifact_runs.pop(key, None)
 
     async def get_artifact(self, artifact_id: str) -> dict:
         return self._artifacts[artifact_id]
