@@ -3,20 +3,20 @@ from datetime import timedelta
 
 import pytest
 
-from kernel.models import OperatorContext
-from kernel.postgres import PostgresRepository
+from automaton.models import OperatorContext
+from automaton.postgres import PostgresRepository
 from tests.graphs import CHAIN
-from kernel.worker import advance_once
+from automaton.worker import advance_once
 from tests.sample import NOW, INPUT
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("BOOK_INPUT_DATABASE_URL"),
-    reason="未设置 BOOK_INPUT_DATABASE_URL",
+    not os.environ.get("AUTOMATON_DATABASE_URL"),
+    reason="未设置 AUTOMATON_DATABASE_URL",
 )
 
 
 async def test_postgres_restart_skips_succeeded_operator() -> None:
-    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
     await repo.connect()
     await repo.ensure_schema()
     calls = {"plan_pubmed_query": 0}
@@ -55,7 +55,7 @@ async def test_postgres_restart_skips_succeeded_operator() -> None:
 
 
 async def test_postgres_does_not_claim_waiting_human() -> None:
-    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
     await repo.connect()
     await repo.ensure_schema()
     try:
@@ -76,7 +76,7 @@ async def test_postgres_does_not_claim_waiting_human() -> None:
 
 
 async def test_postgres_holds_lease_until_batch_outcome_and_clears_rewind_attempts() -> None:
-    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
     await repo.connect()
     await repo.ensure_schema()
     try:
@@ -116,7 +116,7 @@ async def test_postgres_holds_lease_until_batch_outcome_and_clears_rewind_attemp
 
 
 async def test_postgres_marks_a_finished_run_succeeded() -> None:
-    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
     await repo.connect()
     await repo.ensure_schema()
     try:

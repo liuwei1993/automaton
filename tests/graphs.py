@@ -1,6 +1,6 @@
 """内核测试用的图。节点名是夹具，不代表某个业务。"""
 
-from kernel.template import NodeSpec, Template
+from automaton.template import NodeSpec, Template
 
 CHAIN = Template(
     template_id="chain.demo",

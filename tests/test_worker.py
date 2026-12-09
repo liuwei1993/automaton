@@ -1,10 +1,11 @@
 import asyncio
 from datetime import timedelta
 
-from kernel.models import OperatorContext
-from kernel.repository import MemoryRepository
+from automaton.models import OperatorContext
+from automaton.repository import MemoryRepository
+from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN, PARALLEL_JOIN
-from kernel.worker import MAX_ATTEMPTS, advance_once
+from automaton.worker import MAX_ATTEMPTS, advance_once
 from tests.sample import NOW, INPUT
 
 
@@ -159,8 +160,10 @@ async def test_heartbeat_failure_still_persists_the_operator_result(monkeypatch)
     await repo.create_run("run-1", CHAIN, INPUT, NOW)
 
     parked = False
+    slept: list[float] = []
 
-    async def paced(_seconds: float) -> None:
+    async def paced(seconds: float) -> None:
+        slept.append(seconds)
         nonlocal parked
         if not parked:
             parked = True
@@ -170,7 +173,7 @@ async def test_heartbeat_failure_still_persists_the_operator_result(monkeypatch)
     async def boom(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("heartbeat down")
 
-    monkeypatch.setattr("kernel.worker.asyncio.sleep", paced)
+    monkeypatch.setattr("automaton.worker.asyncio.sleep", paced)
     repo.heartbeat = boom  # type: ignore[method-assign]
 
     async def plan(ctx: OperatorContext) -> dict:
@@ -186,8 +189,10 @@ async def test_heartbeat_failure_still_persists_the_operator_result(monkeypatch)
         },
         "worker-a",
         NOW,
+        heartbeat_interval=4,
     )
 
+    assert slept[0] == 4
     assert done is not None
     assert done.status == "pending"
     assert done.outputs["plan_query"]
@@ -211,6 +216,75 @@ async def test_transaction_flag_stays_on_the_task() -> None:
 
     await asyncio.gather(hold(), other())
     assert seen == {"hold": True, "other": False}
+
+
+async def test_first_failure_can_end_the_run() -> None:
+    repo = MemoryRepository()
+
+    async def always_down(ctx: OperatorContext) -> dict:
+        raise RuntimeError("down")
+
+    operators = {
+        "plan_pubmed_query": always_down,
+        "search_pubmed": always_down,
+        "draft_section": always_down,
+    }
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    failed = await advance_once(
+        repo, CHAIN, operators, "worker-a", NOW, max_attempts=1
+    )
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.attempts["plan_query"] == 1
+    assert await advance_once(repo, CHAIN, operators, "worker-a", NOW, max_attempts=1) is None
+
+
+async def test_operator_does_not_see_a_sibling_port() -> None:
+    repo = MemoryRepository()
+    template = Template(
+        template_id="sibling.ports",
+        version="0.1.0",
+        entry="left",
+        nodes=[
+            NodeSpec(node_id="left", operator="left", output_field="left_ref"),
+            NodeSpec(node_id="right", operator="right", output_field="right_ref"),
+            NodeSpec(
+                node_id="mid",
+                operator="mid",
+                output_field="mid_ref",
+                dependencies=["left"],
+            ),
+            NodeSpec(
+                node_id="follow",
+                operator="follow",
+                output_field="follow_ref",
+                dependencies=["mid"],
+            ),
+        ],
+    )
+    seen: dict[str, dict] = {}
+
+    async def left(ctx: OperatorContext) -> dict:
+        return {"side": "left"}
+
+    async def right(ctx: OperatorContext) -> dict:
+        return {"side": "right"}
+
+    async def mid(ctx: OperatorContext) -> dict:
+        return {"via": "left"}
+
+    async def follow(ctx: OperatorContext) -> dict:
+        seen["ports"] = dict(ctx.ports)
+        return {"joined": True}
+
+    operators = {"left": left, "right": right, "mid": mid, "follow": follow}
+    await repo.create_run("run-1", template, INPUT, NOW)
+    for _ in range(3):
+        done = await advance_once(repo, template, operators, "worker-a", NOW)
+        assert done is not None
+    assert set(done.outputs) == {"left", "right", "mid", "follow"}
+    assert set(seen["ports"]) == {"left_ref", "mid_ref"}
+    assert seen["ports"]["left_ref"] == {"side": "left"}
 
 
 async def test_two_runs_advance_together() -> None:

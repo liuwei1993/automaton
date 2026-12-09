@@ -1,10 +1,10 @@
 import pytest
 
-from kernel.catalog import TemplateCatalog, require_ready
-from kernel.repository import MemoryRepository
-from kernel.template import NodeSpec, Template
+from automaton.catalog import TemplateCatalog, require_ready
+from automaton.repository import MemoryRepository
+from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN
-from kernel.worker import advance_once
+from automaton.worker import advance_once
 from tests.sample import NOW, INPUT
 
 

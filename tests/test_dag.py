@@ -2,12 +2,12 @@ from datetime import timedelta
 
 import pytest
 
-from kernel.errors import HumanInterventionRequired
-from kernel.models import OperatorContext
-from kernel.repository import MemoryRepository
-from kernel.template import NodeSpec, Template
+from automaton.errors import HumanInterventionRequired
+from automaton.models import OperatorContext
+from automaton.repository import MemoryRepository
+from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN, PARALLEL_JOIN
-from kernel.worker import advance_once
+from automaton.worker import advance_once
 from tests.sample import NOW, INPUT
 
 
@@ -142,7 +142,7 @@ async def test_missing_dependency_fails_the_run() -> None:
     failed = await advance_once(repo, broken, {"only": only}, "worker-a", NOW)
     assert failed is not None
     assert failed.status == "failed"
-    assert failed.last_error == "依赖未满足，没有可运行节点"
+    assert failed.last_error == "节点 only 依赖了不存在的节点 missing"
 
 
 async def test_rewind_drops_downstream_without_rerunning_prefix() -> None:
@@ -483,7 +483,7 @@ async def test_cycle_fails_before_running_a_ready_node() -> None:
     failed = await advance_once(repo, template, {"free": free}, "worker-a", NOW)
     assert failed is not None
     assert failed.status == "failed"
-    assert failed.last_error == "模板存在循环依赖"
+    assert failed.last_error == "模板存在循环依赖: left, right"
     assert called["n"] == 0
     assert failed.outputs == {}
 

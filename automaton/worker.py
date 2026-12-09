@@ -11,11 +11,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Literal, Protocol
 
-from kernel.catalog import TemplateCatalog
-from kernel.errors import HumanInterventionRequired
-from kernel.models import RunRecord, RunState, OperatorContext
-from kernel.repository import RetryStatus
-from kernel.template import NodeSpec, Template
+from automaton.catalog import TemplateCatalog
+from automaton.errors import HumanInterventionRequired
+from automaton.models import RunRecord, RunState, OperatorContext
+from automaton.repository import RetryStatus
+from automaton.template import NodeSpec, Template
 
 MAX_ATTEMPTS = 3
 Operator = Callable[[OperatorContext], Awaitable[dict]]
@@ -128,8 +128,11 @@ async def advance_once(
     worker_id: str,
     now: datetime,
     clock: Clock | None = None,
+    *,
+    max_attempts: int = MAX_ATTEMPTS,
+    heartbeat_interval: float = 10,
 ) -> RunRecord | None:
-    """领取并推进一个节点。clock 决定失败后的重试时刻，默认是当前时间。"""
+    """领取并推进当前就绪集。clock 决定失败后的重试时刻，默认是当前时间。"""
     if repo.in_transaction:
         raise RuntimeError("领取前不应处于仓库事务中")
     schedule = clock or (lambda: datetime.now(timezone.utc))
@@ -142,6 +145,10 @@ async def advance_once(
     all_ids = {node.node_id for node in template.nodes}
     if completed >= all_ids:
         return await repo.mark_succeeded(claimed.run_id, claimed.version)
+    try:
+        order_ids = template.ordered_ids()
+    except (RuntimeError, ValueError) as exc:
+        return await repo.mark_failed(claimed.run_id, claimed.version, str(exc))
     ready = template.ready_nodes(completed)
     if not ready:
         return await repo.mark_failed(
@@ -149,10 +156,6 @@ async def advance_once(
             claimed.version,
             "依赖未满足，没有可运行节点",
         )
-    try:
-        order_ids = template.ordered_ids()
-    except RuntimeError as exc:
-        return await repo.mark_failed(claimed.run_id, claimed.version, str(exc))
     missing = [
         node.operator
         for node in ready
@@ -176,8 +179,11 @@ async def advance_once(
                 HumanInterventionRequired("等待确认"),
             )
         try:
+            visible = template.upstream_output_fields(node.node_id)
             loaded: dict[str, dict] = {}
             for field, ref in claimed.state.ports.items():
+                if field not in visible:
+                    continue
                 loaded[field] = await repo.get_artifact(ref)
             payload = await operators[node.operator](
                 OperatorContext(input_payload=claimed.state.input_payload, ports=loaded)
@@ -190,7 +196,7 @@ async def advance_once(
 
     async def hold_lease() -> None:
         while True:
-            await asyncio.sleep(10)
+            await asyncio.sleep(heartbeat_interval)
             try:
                 await repo.heartbeat(
                     claimed.run_id,
@@ -215,7 +221,7 @@ async def advance_once(
     successes = [item for item in results if item.kind == "ok"]
     hitl = next((item for item in results if item.kind == "hitl"), None)
     errors = [item for item in results if item.kind == "err"]
-    errors.sort(key=lambda item: item.attempt >= MAX_ATTEMPTS)
+    errors.sort(key=lambda item: item.attempt >= max_attempts)
 
     version = claimed.version
     state = claimed.state
@@ -243,12 +249,12 @@ async def advance_once(
         )
         version = record.version
 
-    terminal = any(item.attempt >= MAX_ATTEMPTS for item in errors)
+    terminal = any(item.attempt >= max_attempts for item in errors)
     if errors:
         for index, item in enumerate(errors):
             assert item.error is not None
             status: RetryStatus = (
-                "failed" if item.attempt >= MAX_ATTEMPTS else "retry_scheduled"
+                "failed" if item.attempt >= max_attempts else "retry_scheduled"
             )
             release = index == len(errors) - 1 and (terminal or hitl is None)
             record = await repo.schedule_retry(

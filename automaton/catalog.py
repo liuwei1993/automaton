@@ -1,6 +1,6 @@
 """进程内模板目录。图不写入数据库。"""
 
-from kernel.template import Template
+from automaton.template import Template
 
 
 class TemplateCatalog:

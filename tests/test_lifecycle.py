@@ -2,12 +2,12 @@ from datetime import timedelta
 
 import pytest
 
-from kernel.catalog import TemplateCatalog
-from kernel.models import OperatorContext
-from kernel.repository import MemoryRepository
-from kernel.template import NodeSpec, Template
+from automaton.catalog import TemplateCatalog
+from automaton.models import OperatorContext
+from automaton.repository import MemoryRepository
+from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN, GATE
-from kernel.worker import advance_once
+from automaton.worker import advance_once
 from tests.sample import NOW, INPUT
 
 

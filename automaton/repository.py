@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import uuid4
 
-from kernel.models import (
+from automaton.models import (
     CONTINUE_AT,
     Approval,
     RewindRevision,
@@ -13,7 +13,7 @@ from kernel.models import (
     RunState,
     input_payload_of,
 )
-from kernel.template import Template
+from automaton.template import Template
 
 RetryStatus = Literal["retry_scheduled", "failed"]
 Affects = Literal["self", "downstream"]
@@ -60,7 +60,7 @@ class MemoryRepository:
         self,
         run_id: str,
         template: Template,
-        section: object,
+        input: object,
         now: datetime,
     ) -> RunRecord:
         existing = self._runs.get(run_id)
@@ -77,7 +77,7 @@ class MemoryRepository:
             template_version=template.version,
             status="pending",
             current_node=template.entry,
-            state=RunState(input_payload=input_payload_of(section)),
+            state=RunState(input_payload=input_payload_of(input)),
             version=1,
             next_run_at=now,
         )

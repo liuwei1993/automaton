@@ -28,6 +28,11 @@ class Template(BaseModel):
         raise KeyError(node_id)
 
     def ordered_ids(self) -> list[str]:
+        known = {spec.node_id for spec in self.nodes}
+        for spec in self.nodes:
+            for dep in spec.dependencies:
+                if dep not in known:
+                    raise ValueError(f"节点 {spec.node_id} 依赖了不存在的节点 {dep}")
         remaining = list(self.nodes)
         done: set[str] = set()
         ordered: list[str] = []
@@ -38,7 +43,8 @@ class Template(BaseModel):
                 if all(dep in done for dep in spec.dependencies)
             ]
             if not batch:
-                raise RuntimeError("模板存在循环依赖")
+                stuck = ", ".join(spec.node_id for spec in remaining)
+                raise RuntimeError(f"模板存在循环依赖: {stuck}")
             for spec in batch:
                 ordered.append(spec.node_id)
                 done.add(spec.node_id)
@@ -52,4 +58,17 @@ class Template(BaseModel):
             if spec.node_id not in completed
             and all(dep in completed for dep in spec.dependencies)
         ]
+
+    def upstream_output_fields(self, node_id: str) -> set[str]:
+        """依赖闭包上的端口名。直接前驱和更早的祖先都算，没有依赖边的兄弟不算。"""
+        by_id = {spec.node_id: spec for spec in self.nodes}
+        seen: set[str] = set()
+        stack = list(by_id[node_id].dependencies)
+        while stack:
+            current = stack.pop()
+            if current in seen or current not in by_id:
+                continue
+            seen.add(current)
+            stack.extend(by_id[current].dependencies)
+        return {by_id[item].output_field for item in seen}
 

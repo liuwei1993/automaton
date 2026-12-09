@@ -1,4 +1,4 @@
-"""控制面记录。不包含著作字段。"""
+"""控制面记录。不含业务字段。"""
 
 from datetime import datetime, timezone
 from typing import Any, Literal

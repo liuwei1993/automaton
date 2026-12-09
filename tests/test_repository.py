@@ -2,8 +2,8 @@ from datetime import timedelta
 
 import pytest
 
-from kernel.models import CONTINUE_AT
-from kernel.repository import MemoryRepository
+from automaton.models import CONTINUE_AT
+from automaton.repository import MemoryRepository
 from tests.graphs import CHAIN, GATE
 from tests.sample import NOW, INPUT
 

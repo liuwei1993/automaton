@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from kernel.models import RunRecord, RunState
+from automaton.models import RunRecord, RunState
 
 
 def test_run_state_starts_without_artifact_refs() -> None:

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import asyncpg
 
-from kernel.models import (
+from automaton.models import (
     CONTINUE_AT,
     Approval,
     RewindRevision,
@@ -16,8 +16,8 @@ from kernel.models import (
     RunState,
     input_payload_of,
 )
-from kernel.repository import Affects, RetryStatus, TransactionDepth, kept_nodes, plan_rewind
-from kernel.template import Template
+from automaton.repository import Affects, RetryStatus, TransactionDepth, kept_nodes, plan_rewind
+from automaton.template import Template
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
@@ -54,7 +54,7 @@ class PostgresRepository:
         self,
         run_id: str,
         template: Template,
-        section: object,
+        input: object,
         now: datetime,
     ) -> RunRecord:
         record = RunRecord(
@@ -63,7 +63,7 @@ class PostgresRepository:
             template_version=template.version,
             status="pending",
             current_node=template.entry,
-            state=RunState(input_payload=input_payload_of(section)),
+            state=RunState(input_payload=input_payload_of(input)),
             version=1,
             next_run_at=now,
         )
