@@ -1,12 +1,13 @@
 """控制面记录。不含业务字段。"""
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Literal
 
 # 未结束的 Run 释放后排在按真实时间创建的 Run 前面。
 CONTINUE_AT = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 RunStatus = Literal[
@@ -27,12 +28,15 @@ class RunState(BaseModel):
 
 
 class OperatorContext(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     node_id: str = ""
     index: int | None = None
     item: Any = None
     previous: list[dict[str, Any]] = Field(default_factory=list)
     input_payload: dict[str, Any] = Field(default_factory=dict)
     ports: dict[str, Any] = Field(default_factory=dict)
+    stop: asyncio.Event = Field(default_factory=asyncio.Event, exclude=True)
 
 
 class RewindRevision(BaseModel):

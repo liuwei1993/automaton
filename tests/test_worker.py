@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 
-from automaton.errors import RunCancelled, TerminalFailure
+from automaton.errors import LeaseLost, RunCancelled, TerminalFailure
 from automaton.models import OperatorContext
 from automaton.repository import MemoryRepository
 from automaton.template import NodeSpec, Template
@@ -159,28 +159,125 @@ async def test_missing_operator_fails_without_calling_others() -> None:
     assert calls == []
 
 
-async def test_heartbeat_failure_still_persists_the_operator_result(monkeypatch) -> None:
-    repo = MemoryRepository()
-    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+def _operators_blocking_on_event() -> dict:
+    async def plan(ctx: OperatorContext) -> dict:
+        await asyncio.Event().wait()
+        return {"query": "asthma"}
 
-    parked = False
+    return {
+        "plan_pubmed_query": plan,
+        "search_pubmed": plan,
+        "draft_section": plan,
+    }
+
+
+def _patch_first_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     slept: list[float] = []
+    parked = False
 
     async def paced(seconds: float) -> None:
-        slept.append(seconds)
         nonlocal parked
+        slept.append(seconds)
         if not parked:
             parked = True
             return None
         await asyncio.Event().wait()
 
-    async def boom(*_args: object, **_kwargs: object) -> None:
+    monkeypatch.setattr("automaton.worker.asyncio.sleep", paced)
+    return slept
+
+
+async def test_heartbeat_transport_failure_releases_without_persisting(monkeypatch) -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    slept = _patch_first_sleep(monkeypatch)
+
+    async def boom(*_args: object, **_kwargs: object) -> bool:
         raise RuntimeError("heartbeat down")
 
-    monkeypatch.setattr("automaton.worker.asyncio.sleep", paced)
     repo.heartbeat = boom  # type: ignore[method-assign]
+    with pytest.raises(LeaseLost) as caught:
+        await advance_once(
+            repo,
+            CHAIN,
+            _operators_blocking_on_event(),
+            "worker-a",
+            NOW,
+            heartbeat_interval=4,
+        )
+
+    assert slept[0] == 4
+    assert caught.value.released is True
+    assert caught.value.run_id == "run-1"
+    stored = await repo.get_run("run-1")
+    assert stored.status == "pending"
+    assert stored.worker_id is None
+    assert stored.outputs == {}
+
+
+async def test_stolen_lease_is_not_released(monkeypatch) -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    _patch_first_sleep(monkeypatch)
+    seen: dict[str, asyncio.Event] = {}
 
     async def plan(ctx: OperatorContext) -> dict:
+        seen["stop"] = ctx.stop
+        await ctx.stop.wait()
+        return {"query": "asthma"}
+
+    async def stolen(run_id: str, version: int, worker_id: str, now: object) -> bool:
+        run = repo._runs[run_id]
+        run.worker_id = "worker-b"
+        run.version += 1
+        return False
+
+    repo.heartbeat = stolen  # type: ignore[method-assign]
+    with pytest.raises(LeaseLost) as caught:
+        await advance_once(
+            repo,
+            CHAIN,
+            {
+                "plan_pubmed_query": plan,
+                "search_pubmed": plan,
+                "draft_section": plan,
+            },
+            "worker-a",
+            NOW,
+            heartbeat_interval=4,
+        )
+
+    assert caught.value.released is False
+    assert seen["stop"].is_set() is True
+    stored = await repo.get_run("run-1")
+    assert stored.status == "running"
+    assert stored.worker_id == "worker-b"
+    assert stored.outputs == {}
+
+
+async def test_heartbeat_uses_the_schedule_clock(monkeypatch) -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    mark = NOW + timedelta(hours=3)
+    seen: dict[str, object] = {}
+    proceed = asyncio.Event()
+
+    async def paced(seconds: float) -> None:
+        if not seen.get("slept"):
+            seen["slept"] = True
+            return None
+        await asyncio.Event().wait()
+
+    async def capture(run_id: str, version: int, worker_id: str, now: object) -> bool:
+        seen["now"] = now
+        proceed.set()
+        return True
+
+    monkeypatch.setattr("automaton.worker.asyncio.sleep", paced)
+    repo.heartbeat = capture  # type: ignore[method-assign]
+
+    async def plan(ctx: OperatorContext) -> dict:
+        await proceed.wait()
         return {"query": "asthma"}
 
     done = await advance_once(
@@ -193,15 +290,12 @@ async def test_heartbeat_failure_still_persists_the_operator_result(monkeypatch)
         },
         "worker-a",
         NOW,
+        clock=lambda: mark,
         heartbeat_interval=4,
     )
-
-    assert slept[0] == 4
+    assert seen["now"] == mark
     assert done is not None
-    assert done.status == "pending"
     assert done.outputs["plan_query"]
-    stored = await repo.get_artifact(done.outputs["plan_query"])
-    assert stored == {"query": "asthma"}
 
 
 async def test_transaction_flag_stays_on_the_task() -> None:

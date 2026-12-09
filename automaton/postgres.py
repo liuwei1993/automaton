@@ -288,11 +288,28 @@ class PostgresRepository:
             json.dumps({node_id: attempt}),
             release,
             scheduled,
-            datetime.now(timezone.utc),
+            now,
         )
         if row is None:
             raise RuntimeError(f"版本冲突: {run_id}")
         return _record(row)
+
+    async def release_if_owner(self, run_id: str, version: int, worker_id: str) -> bool:
+        row = await self._fetchrow(
+            """
+            UPDATE kernel_runs
+            SET status = 'pending',
+                worker_id = NULL,
+                heartbeat_at = NULL,
+                version = version + 1
+            WHERE run_id = $1 AND version = $2 AND worker_id = $3 AND status = 'running'
+            RETURNING run_id
+            """,
+            run_id,
+            version,
+            worker_id,
+        )
+        return row is not None
 
     async def release_worker(self, worker_id: str) -> None:
         await self._execute(
@@ -319,9 +336,11 @@ class PostgresRepository:
         *,
         release: bool = True,
         attempt_key: str | None = None,
+        now: datetime | None = None,
     ) -> RunRecord:
         stored_status = status if release else "running"
         key = attempt_key or node_id
+        beat = now if now is not None else datetime.now(timezone.utc)
         row = await self._fetchrow(
             """
             UPDATE kernel_runs
@@ -344,7 +363,7 @@ class PostgresRepository:
             error,
             next_run_at,
             release,
-            datetime.now(timezone.utc),
+            beat,
         )
         if row is None:
             raise RuntimeError(f"版本冲突: {run_id}")
@@ -360,8 +379,10 @@ class PostgresRepository:
         *,
         attempt_key: str,
         release: bool = True,
+        now: datetime | None = None,
     ) -> RunRecord:
         stored_status = "pending" if release else "running"
+        beat = now if now is not None else datetime.now(timezone.utc)
         row = await self._fetchrow(
             """
             UPDATE kernel_runs
@@ -390,7 +411,7 @@ class PostgresRepository:
             stored_status,
             release,
             CONTINUE_AT,
-            datetime.now(timezone.utc),
+            beat,
         )
         if row is None:
             raise RuntimeError(f"版本冲突: {run_id}")
@@ -653,18 +674,20 @@ class PostgresRepository:
         version: int,
         worker_id: str,
         now: datetime,
-    ) -> None:
-        await self._execute(
+    ) -> bool:
+        row = await self._fetchrow(
             """
             UPDATE kernel_runs
             SET heartbeat_at = $4
             WHERE run_id = $1 AND version = $2 AND worker_id = $3 AND status = 'running'
+            RETURNING run_id
             """,
             run_id,
             version,
             worker_id,
             now,
         )
+        return row is not None
 
     def _enter_tx(self) -> None:
         self._tx.enter()

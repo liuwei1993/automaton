@@ -103,6 +103,21 @@ class MemoryRepository:
                 run.heartbeat_at = None
                 run.version += 1
 
+    async def release_if_owner(self, run_id: str, version: int, worker_id: str) -> bool:
+        run = self._runs.get(run_id)
+        if (
+            run is None
+            or run.version != version
+            or run.worker_id != worker_id
+            or run.status != "running"
+        ):
+            return False
+        run.status = "pending"
+        run.worker_id = None
+        run.heartbeat_at = None
+        run.version += 1
+        return True
+
     async def expire_lease(self, run_id: str, heartbeat_at: datetime) -> None:
         self._runs[run_id].heartbeat_at = heartbeat_at
 
@@ -196,7 +211,7 @@ class MemoryRepository:
                 run.next_run_at = now if finished else CONTINUE_AT
             else:
                 run.status = "running"
-                run.heartbeat_at = datetime.now(timezone.utc)
+                run.heartbeat_at = now
             return run.model_copy(deep=True)
         finally:
             self._exit_tx()
@@ -213,6 +228,7 @@ class MemoryRepository:
         *,
         release: bool = True,
         attempt_key: str | None = None,
+        now: datetime | None = None,
     ) -> RunRecord:
         self._enter_tx()
         try:
@@ -228,7 +244,7 @@ class MemoryRepository:
                 run.next_run_at = next_run_at
             else:
                 run.status = "running"
-                run.heartbeat_at = datetime.now(timezone.utc)
+                run.heartbeat_at = now if now is not None else datetime.now(timezone.utc)
             return run.model_copy(deep=True)
         finally:
             self._exit_tx()
@@ -243,6 +259,7 @@ class MemoryRepository:
         *,
         attempt_key: str,
         release: bool = True,
+        now: datetime | None = None,
     ) -> RunRecord:
         self._enter_tx()
         try:
@@ -261,7 +278,7 @@ class MemoryRepository:
                 run.next_run_at = CONTINUE_AT
             else:
                 run.status = "running"
-                run.heartbeat_at = datetime.now(timezone.utc)
+                run.heartbeat_at = now if now is not None else datetime.now(timezone.utc)
             return run.model_copy(deep=True)
         finally:
             self._exit_tx()
@@ -431,13 +448,14 @@ class MemoryRepository:
         version: int,
         worker_id: str,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         run = self._runs.get(run_id)
         if run is None or run.version != version or run.worker_id != worker_id:
-            return
+            return False
         if run.status != "running":
-            return
+            return False
         run.heartbeat_at = now
+        return True
 
     def _locked(self, run_id: str, version: int) -> RunRecord:
         run = self._runs[run_id]

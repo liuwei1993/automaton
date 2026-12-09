@@ -23,3 +23,12 @@ class RunCancelled(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+class LeaseLost(Exception):
+    """本轮已不能证明自己还持有租约。不落盘。"""
+
+    def __init__(self, run_id: str, *, released: bool) -> None:
+        super().__init__(run_id)
+        self.run_id = run_id
+        self.released = released

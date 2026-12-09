@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Literal, Protocol
 
 from automaton.catalog import TemplateCatalog
-from automaton.errors import HumanInterventionRequired, RunCancelled, TerminalFailure
+from automaton.errors import HumanInterventionRequired, LeaseLost, RunCancelled, TerminalFailure
 from automaton.models import RunRecord, RunState, OperatorContext
 from automaton.repository import RetryStatus
 from automaton.template import NodeSpec, Template
@@ -75,6 +75,7 @@ class SupportsKernel(Protocol):
         *,
         attempt_key: str,
         release: bool,
+        now: datetime | None = None,
     ) -> RunRecord: ...
 
     async def defer(
@@ -99,6 +100,7 @@ class SupportsKernel(Protocol):
         *,
         release: bool = True,
         attempt_key: str | None = None,
+        now: datetime | None = None,
     ) -> RunRecord: ...
 
     async def heartbeat(
@@ -107,7 +109,9 @@ class SupportsKernel(Protocol):
         version: int,
         worker_id: str,
         now: datetime,
-    ) -> None: ...
+    ) -> bool: ...
+
+    async def release_if_owner(self, run_id: str, version: int, worker_id: str) -> bool: ...
 
     async def suspend_human(
         self,
@@ -318,6 +322,9 @@ async def advance_once(
             ),
         )
 
+    stop = asyncio.Event()
+    lease_transport = False
+
     async def run_one(node: NodeSpec) -> _Outcome:
         call = repeat_calls.get(node.node_id)
         if call is None:
@@ -357,6 +364,7 @@ async def advance_once(
                     previous=previous,
                     input_payload=claimed.state.input_payload,
                     ports=loaded,
+                    stop=stop,
                 )
             )
             if payload.get("finish_repeat"):
@@ -383,27 +391,56 @@ async def advance_once(
     results = list(synthetics)
     if to_run:
         async def hold_lease() -> None:
+            nonlocal lease_transport
             while True:
                 await asyncio.sleep(heartbeat_interval)
                 try:
-                    await repo.heartbeat(
+                    owned = await repo.heartbeat(
                         claimed.run_id,
                         claimed.version,
                         worker_id,
-                        datetime.now(timezone.utc),
+                        schedule(),
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     logger.exception("续约失败 %s", claimed.run_id)
+                    lease_transport = True
+                    stop.set()
+                    return
+                if not owned:
+                    stop.set()
+                    return
 
+        operator_tasks = [asyncio.create_task(run_one(node)) for node in to_run]
+        stop_task = asyncio.create_task(stop.wait())
         pulse = asyncio.create_task(hold_lease())
+        waiting = {*operator_tasks, stop_task}
         try:
-            results.extend(await asyncio.gather(*(run_one(node) for node in to_run)))
+            while set(operator_tasks) & waiting and not stop.is_set():
+                _done, waiting = await asyncio.wait(
+                    waiting,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            if stop.is_set():
+                for task in operator_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*operator_tasks, return_exceptions=True)
+            else:
+                results.extend(task.result() for task in operator_tasks)
         finally:
             pulse.cancel()
+            stop_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pulse
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
+        if stop.is_set():
+            if lease_transport:
+                await repo.release_if_owner(claimed.run_id, claimed.version, worker_id)
+                raise LeaseLost(claimed.run_id, released=True)
+            raise LeaseLost(claimed.run_id, released=False)
     order = {node_id: index for index, node_id in enumerate(order_ids)}
     results.sort(key=lambda item: order[item.node.node_id])
     if any(item.kind == "cancelled" for item in results):
@@ -495,6 +532,7 @@ async def advance_once(
                     item.attempt,
                     attempt_key=item.attempt_key,
                     release=release and not item.finish_repeat,
+                    now=schedule(),
                 )
             )
             if stored is None or stored.status == "cancelled":
@@ -569,6 +607,7 @@ async def advance_once(
                     status=status,
                     release=release,
                     attempt_key=item.attempt_key or item.node.node_id,
+                    now=schedule(),
                 )
             )
             if stored is None or stored.status == "cancelled":

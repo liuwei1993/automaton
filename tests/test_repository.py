@@ -161,9 +161,11 @@ async def test_schedule_retry_can_keep_the_lease(repo: MemoryRepository) -> None
         attempt=1,
         status="retry_scheduled",
         release=False,
+        now=NOW,
     )
     assert held.status == "running"
     assert held.worker_id == "worker-a"
+    assert held.heartbeat_at == NOW
     assert held.attempts["plan_query"] == 1
     assert await repo.claim_next("worker-b", NOW + timedelta(seconds=1)) is None
 
@@ -254,3 +256,27 @@ async def test_release_worker_rejects_the_old_version(repo: MemoryRepository) ->
     assert after.status == "pending"
     assert after.worker_id is None
     assert after.version == stored.version
+
+
+async def test_heartbeat_reports_ownership(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    assert await repo.heartbeat("run-1", claimed.version, "worker-a", NOW) is True
+    assert (await repo.get_run("run-1")).heartbeat_at == NOW
+    assert await repo.heartbeat("run-1", claimed.version, "worker-b", NOW) is False
+    assert await repo.heartbeat("run-1", claimed.version - 1, "worker-a", NOW) is False
+
+
+async def test_release_if_owner_matches_version_and_worker(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    assert await repo.release_if_owner("run-1", claimed.version - 1, "worker-a") is False
+    assert await repo.release_if_owner("run-1", claimed.version, "worker-b") is False
+    assert (await repo.get_run("run-1")).status == "running"
+    assert await repo.release_if_owner("run-1", claimed.version, "worker-a") is True
+    released = await repo.get_run("run-1")
+    assert released.status == "pending"
+    assert released.worker_id is None
+    assert released.version == claimed.version + 1
