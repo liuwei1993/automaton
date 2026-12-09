@@ -2,6 +2,7 @@
 
 import asyncio
 import contextvars
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import Literal
@@ -20,6 +21,44 @@ from automaton.template import Template
 
 RetryStatus = Literal["retry_scheduled", "failed"]
 Affects = Literal["self", "downstream"]
+ClaimStatus = Literal[
+    "claimed",
+    "missing",
+    "not_due",
+    "lease_held",
+    "unpinned",
+    "inactive",
+    "locked",
+]
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    status: ClaimStatus
+    record: RunRecord | None = None
+
+
+def classify_claim_miss(
+    run: RunRecord | None,
+    now: datetime,
+    lease: timedelta,
+    pins: set[tuple[str, str]] | None,
+) -> ClaimStatus:
+    if run is None:
+        return "missing"
+    if pins is not None and (run.template_id, run.template_version) not in pins:
+        return "unpinned"
+    if run.status in ("succeeded", "failed", "cancelled", "waiting_human"):
+        return "inactive"
+    if run.status in ("pending", "retry_scheduled"):
+        if run.next_run_at > now:
+            return "not_due"
+        return "locked"
+    if run.status == "running" and _lease_active(run, now, lease):
+        return "lease_held"
+    if run.status == "running":
+        return "locked"
+    return "inactive"
 
 
 def _exclusive(method):
@@ -183,22 +222,24 @@ class MemoryRepository:
         worker_id: str,
         now: datetime,
         pins: set[tuple[str, str]] | None = None,
-    ) -> RunRecord | None:
+    ) -> ClaimResult:
         self._enter_tx()
         try:
             run = self._runs.get(run_id)
             if run is None:
-                raise KeyError(run_id)
-            if pins is not None and (run.template_id, run.template_version) not in pins:
-                return None
-            if not self._runnable(run, now):
-                return None
-            run.status = "running"
-            run.worker_id = worker_id
-            run.heartbeat_at = now
-            run.last_error = None
-            run.version += 1
-            return run.model_copy(deep=True)
+                return ClaimResult("missing", None)
+            pinned = pins is None or (run.template_id, run.template_version) in pins
+            if pinned and self._runnable(run, now):
+                run.status = "running"
+                run.worker_id = worker_id
+                run.heartbeat_at = now
+                run.last_error = None
+                run.version += 1
+                return ClaimResult("claimed", run.model_copy(deep=True))
+            return ClaimResult(
+                classify_claim_miss(run, now, self.lease, pins),
+                run.model_copy(deep=True),
+            )
         finally:
             self._exit_tx()
 

@@ -38,6 +38,15 @@ class HeartbeatIntervalError(Exception):
         self.lease = lease
 
 
+class NotClaimed(Exception):
+    """指定的 Run 这一次没有领到。"""
+
+    def __init__(self, status: str, record: object) -> None:
+        super().__init__(status)
+        self.status = status
+        self.record = record
+
+
 class InputConflict(Exception):
     """同一个 run_id 再次创建时输入不一致。"""
 

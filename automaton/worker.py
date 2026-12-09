@@ -16,11 +16,13 @@ from automaton.errors import (
     HeartbeatIntervalError,
     HumanInterventionRequired,
     LeaseLost,
+    NotClaimed,
     RunCancelled,
     TerminalFailure,
     VersionConflict,
 )
 from automaton.models import NodeOutput, OperatorContext, RunRecord, RunState
+from automaton.repository import ClaimResult
 from automaton.repository import RetryStatus
 from automaton.template import NodeSpec, Template
 
@@ -50,7 +52,7 @@ class SupportsKernel(Protocol):
         worker_id: str,
         now: datetime,
         pins: set[tuple[str, str]] | None = None,
-    ) -> RunRecord | None: ...
+    ) -> ClaimResult: ...
 
     async def get_run(self, run_id: str) -> RunRecord: ...
 
@@ -245,9 +247,10 @@ async def advance_once(
         if claimed is None:
             return None
     else:
-        claimed = await repo.claim_run(run_id, worker_id, now, pins)
-        if claimed is None:
-            return await repo.get_run(run_id)
+        outcome = await repo.claim_run(run_id, worker_id, now, pins)
+        if outcome.status != "claimed" or outcome.record is None:
+            raise NotClaimed(outcome.status, outcome.record)
+        claimed = outcome.record
     version = claimed.version
     try:
         template = catalog.get(claimed.template_id, claimed.template_version)

@@ -1,6 +1,6 @@
 [project]
 name = "automaton"
-version = "0.1.0"
+version = "0.2.0"
 description = "版本钉死的节点自动机，指针按提交转移"
 readme = "README.md"
 license = "MIT"

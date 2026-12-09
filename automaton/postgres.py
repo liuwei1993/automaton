@@ -19,9 +19,11 @@ from automaton.models import (
 )
 from automaton.repository import (
     Affects,
+    ClaimResult,
     RetryStatus,
     TransactionDepth,
     _lease_active,
+    classify_claim_miss,
     kept_nodes,
     plan_rewind,
 )
@@ -212,7 +214,7 @@ class PostgresRepository:
         worker_id: str,
         now: datetime,
         pins: set[tuple[str, str]] | None = None,
-    ) -> RunRecord | None:
+    ) -> ClaimResult:
         lease_seconds = int(self.lease.total_seconds())
         pin_sql = ""
         args: list[Any] = [worker_id, now, lease_seconds, run_id]
@@ -252,9 +254,11 @@ class PostgresRepository:
             """,
             *args,
         )
-        if row is None:
-            return None
-        return _record(row)
+        if row is not None:
+            return ClaimResult("claimed", _record(row))
+        found = await self._fetchrow("SELECT * FROM kernel_runs WHERE run_id = $1", run_id)
+        record = _record(found) if found is not None else None
+        return ClaimResult(classify_claim_miss(record, now, self.lease, pins), record)
 
     async def complete_node(
         self,

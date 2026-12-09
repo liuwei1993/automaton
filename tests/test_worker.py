@@ -4,7 +4,13 @@ from datetime import timedelta
 
 import pytest
 
-from automaton.errors import HeartbeatIntervalError, LeaseLost, RunCancelled, TerminalFailure
+from automaton.errors import (
+    HeartbeatIntervalError,
+    LeaseLost,
+    NotClaimed,
+    RunCancelled,
+    TerminalFailure,
+)
 from automaton.models import NodeOutput, OperatorContext
 from automaton.repository import MemoryRepository
 from automaton.template import NodeSpec, Template
@@ -739,18 +745,65 @@ async def test_run_id_waits_until_retry_is_due() -> None:
         called["n"] += 1
         return {"query": "asthma"}
 
-    waiting = await advance_once(
-        repo,
-        CHAIN,
-        {"plan_pubmed_query": plan, "search_pubmed": plan, "draft_section": plan},
-        "worker-a",
-        NOW,
-        run_id="run-1",
-    )
-    assert waiting is not None
-    assert waiting.status == "pending"
-    assert waiting.outputs == {}
+    with pytest.raises(NotClaimed) as caught:
+        await advance_once(
+            repo,
+            CHAIN,
+            {"plan_pubmed_query": plan, "search_pubmed": plan, "draft_section": plan},
+            "worker-a",
+            NOW,
+            run_id="run-1",
+        )
+    assert caught.value.status == "not_due"
+    assert caught.value.record is not None
+    assert caught.value.record.status == "pending"
+    assert caught.value.record.outputs == {}
     assert called["n"] == 0
+
+
+async def test_run_id_reports_a_held_lease() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    called = {"n": 0}
+
+    async def plan(ctx: OperatorContext) -> dict:
+        called["n"] += 1
+        return {"query": "asthma"}
+
+    with pytest.raises(NotClaimed) as caught:
+        await advance_once(
+            repo,
+            CHAIN,
+            {"plan_pubmed_query": plan, "search_pubmed": plan, "draft_section": plan},
+            "worker-b",
+            NOW,
+            run_id="run-1",
+        )
+    assert caught.value.status == "lease_held"
+    assert caught.value.record is not None
+    assert caught.value.record.worker_id == "worker-a"
+    assert called["n"] == 0
+
+
+async def test_run_id_reports_a_missing_run() -> None:
+    repo = MemoryRepository()
+    with pytest.raises(NotClaimed) as caught:
+        await advance_once(repo, CHAIN, {}, "worker-a", NOW, run_id="missing")
+    assert caught.value.status == "missing"
+    assert caught.value.record is None
+
+
+async def test_run_id_reports_an_inactive_run() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    await repo.cancel("run-1")
+    with pytest.raises(NotClaimed) as caught:
+        await advance_once(repo, CHAIN, {}, "worker-a", NOW, run_id="run-1")
+    assert caught.value.status == "inactive"
+    assert caught.value.record is not None
+    assert caught.value.record.status == "cancelled"
 
 
 async def test_finish_repeat_skips_remaining_items() -> None:
