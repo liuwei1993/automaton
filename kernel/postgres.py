@@ -248,7 +248,10 @@ class PostgresRepository:
         await self._execute(
             """
             UPDATE kernel_runs
-            SET status = 'pending', worker_id = NULL, heartbeat_at = NULL
+            SET status = 'pending',
+                worker_id = NULL,
+                heartbeat_at = NULL,
+                version = version + 1
             WHERE worker_id = $1 AND status = 'running'
             """,
             worker_id,

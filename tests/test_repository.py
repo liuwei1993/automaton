@@ -227,3 +227,30 @@ async def test_release_worker_makes_the_run_claimable(repo: MemoryRepository) ->
     again = await repo.claim_next("worker-b", NOW)
     assert again is not None
     assert again.run_id == "run-1"
+
+
+async def test_release_worker_rejects_the_old_version(repo: MemoryRepository) -> None:
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    claimed = await repo.claim_next("worker-a", NOW)
+    assert claimed is not None
+    await repo.release_worker("worker-a")
+    stored = await repo.get_run("run-1")
+    assert stored.version == claimed.version + 1
+    assert stored.next_run_at == NOW
+    with pytest.raises(RuntimeError, match="版本冲突"):
+        await repo.complete_node(
+            run_id="run-1",
+            version=claimed.version,
+            node_id="plan_query",
+            output_ref="ref-1",
+            state=claimed.state,
+            attempt=1,
+            now=NOW,
+            current_node="search_pubmed",
+            finished=False,
+            release=False,
+        )
+    after = await repo.get_run("run-1")
+    assert after.status == "pending"
+    assert after.worker_id is None
+    assert after.version == stored.version

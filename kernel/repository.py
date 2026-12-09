@@ -101,6 +101,7 @@ class MemoryRepository:
                 run.status = "pending"
                 run.worker_id = None
                 run.heartbeat_at = None
+                run.version += 1
 
     async def expire_lease(self, run_id: str, heartbeat_at: datetime) -> None:
         self._runs[run_id].heartbeat_at = heartbeat_at
