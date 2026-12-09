@@ -1,6 +1,9 @@
 import asyncio
 from datetime import timedelta
 
+import pytest
+
+from automaton.errors import RunCancelled, TerminalFailure
 from automaton.models import OperatorContext
 from automaton.repository import MemoryRepository
 from automaton.template import NodeSpec, Template
@@ -147,11 +150,12 @@ async def test_missing_operator_fails_without_calling_others() -> None:
         calls.append("right")
         return {"side": "right"}
 
-    failed = await advance_once(repo, PARALLEL_JOIN, {"right": right}, "worker-a", NOW)
+    parked = await advance_once(repo, PARALLEL_JOIN, {"right": right}, "worker-a", NOW)
 
-    assert failed is not None
-    assert failed.status == "failed"
-    assert failed.last_error == "缺少算子 left"
+    assert parked is not None
+    assert parked.status == "pending"
+    assert parked.last_error == "缺少算子 left"
+    assert parked.attempts == {}
     assert calls == []
 
 
@@ -309,3 +313,247 @@ async def test_two_runs_advance_together() -> None:
     assert {first.run_id, second.run_id} == {"run-1", "run-2"}
     assert first.outputs["plan_query"]
     assert second.outputs["plan_query"]
+
+
+def _repeat_template(*nodes: NodeSpec, template_id: str = "repeat.demo") -> Template:
+    return Template(
+        template_id=template_id,
+        version="1",
+        entry=nodes[0].node_id,
+        nodes=list(nodes),
+    )
+
+
+def _research_node(**overrides: object) -> NodeSpec:
+    fields: dict[str, object] = {
+        "node_id": "research",
+        "operator": "research_group",
+        "output_field": "research_ref",
+        "repeat_over": "groups",
+    }
+    fields.update(overrides)
+    return NodeSpec(**fields)  # type: ignore[arg-type]
+
+
+async def test_repeat_resumes_at_the_next_item() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+    seen: list[tuple[int | None, object, list]] = []
+
+    async def research(ctx: OperatorContext) -> dict:
+        seen.append((ctx.index, ctx.item, [item["n"] for item in ctx.previous]))
+        return {"n": ctx.index, "item": ctx.item}
+
+    operators = {"research_group": research}
+    await repo.create_run("run-1", template, {"groups": ["a", "b", "c"]}, NOW)
+    first = await advance_once(repo, template, operators, "worker-a", NOW)
+    second = await advance_once(repo, template, operators, "worker-a", NOW)
+    assert first is not None and second is not None
+    assert "research" not in second.outputs
+    assert len(second.steps["research"]) == 2
+    third = await advance_once(repo, template, operators, "worker-b", NOW)
+    assert third is not None
+    assert [item[0] for item in seen] == [0, 1, 2]
+    assert seen[2] == (2, "c", [0, 1])
+    assert third.status == "succeeded"
+    assert len((await repo.get_artifact(third.outputs["research"]))["items"]) == 3
+
+
+async def test_repeat_failure_does_not_rerun_finished_items() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+    counts = {0: 0, 1: 0}
+
+    async def research(ctx: OperatorContext) -> dict:
+        assert ctx.index is not None
+        counts[ctx.index] += 1
+        if ctx.index == 1 and counts[1] == 1:
+            raise RuntimeError("boom")
+        return {"n": ctx.index}
+
+    operators = {"research_group": research}
+    await repo.create_run("run-1", template, {"groups": ["a", "b"]}, NOW)
+    moment = NOW
+    stepped = await advance_once(repo, template, operators, "worker-a", moment, clock=lambda: moment)
+    assert stepped is not None and stepped.status == "pending"
+    failed = await advance_once(
+        repo, template, operators, "worker-a", moment, clock=lambda: moment
+    )
+    assert failed is not None and failed.status == "retry_scheduled"
+    assert failed.current_node == "research"
+    assert failed.attempts["research#1"] == 1
+    moment = failed.next_run_at
+    resumed = await advance_once(
+        repo, template, operators, "worker-b", moment, clock=lambda: moment
+    )
+    assert resumed is not None and resumed.status == "succeeded"
+    assert counts == {0: 1, 1: 2}
+
+
+async def test_unlimited_attempts_stay_retryable() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node(max_attempts=None))
+
+    async def research(ctx: OperatorContext) -> dict:
+        raise RuntimeError("down")
+
+    await repo.create_run("run-1", template, {"groups": ["a"]}, NOW)
+    moment = NOW
+    record = None
+    for _ in range(4):
+        record = await advance_once(
+            repo,
+            template,
+            {"research_group": research},
+            "worker-a",
+            moment,
+            clock=lambda current=moment: current,
+        )
+        assert record is not None
+        assert record.status == "retry_scheduled"
+        moment = record.next_run_at
+    assert record is not None
+    assert record.attempts["research#0"] == 4
+
+
+async def test_terminal_failure_stops_on_the_first_attempt() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+
+    async def research(ctx: OperatorContext) -> dict:
+        raise TerminalFailure("节已删除")
+
+    await repo.create_run("run-1", template, {"groups": ["a"]}, NOW)
+    failed = await advance_once(repo, template, {"research_group": research}, "worker-a", NOW)
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.last_error == "节已删除"
+    assert await advance_once(repo, template, {"research_group": research}, "worker-a", NOW) is None
+
+
+async def test_cancel_pending_run_is_not_claimed() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+    await repo.create_run("run-1", template, {"groups": ["a"]}, NOW)
+    cancelled = await repo.cancel("run-1")
+    assert cancelled.status == "cancelled"
+    again = await repo.cancel("run-1")
+    assert again.status == "cancelled"
+    assert await advance_once(repo, template, {}, "worker-a", NOW) is None
+
+
+async def test_cancel_during_step_discards_the_uncommitted_item() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+
+    async def research(ctx: OperatorContext) -> dict:
+        await repo.cancel("run-1")
+        return {"n": ctx.index}
+
+    await repo.create_run("run-1", template, {"groups": ["a"]}, NOW)
+    stopped = await advance_once(
+        repo, template, {"research_group": research}, "worker-a", NOW
+    )
+    assert stopped is not None
+    assert stopped.status == "cancelled"
+    assert stopped.steps == {}
+
+
+async def test_succeeded_run_cannot_be_cancelled() -> None:
+    repo = MemoryRepository()
+    await repo.create_run("run-1", CHAIN, INPUT, NOW)
+    stored = repo._runs["run-1"]
+    stored.status = "succeeded"
+    with pytest.raises(RuntimeError, match="不能取消"):
+        await repo.cancel("run-1")
+
+
+async def test_rewind_drops_downstream_steps() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(
+        _research_node(),
+        NodeSpec(
+            node_id="write",
+            operator="write_unit",
+            output_field="write_ref",
+            repeat_over="units",
+            dependencies=["research"],
+        ),
+    )
+
+    async def research(ctx: OperatorContext) -> dict:
+        return {"n": ctx.index}
+
+    async def write(ctx: OperatorContext) -> dict:
+        return {"body": ctx.item}
+
+    operators = {"research_group": research, "write_unit": write}
+    await repo.create_run("run-1", template, {"groups": ["g"], "units": ["u0", "u1"]}, NOW)
+    await advance_once(repo, template, operators, "worker-a", NOW)
+    partial = await advance_once(repo, template, operators, "worker-a", NOW)
+    assert partial is not None
+    assert "write#0" in partial.attempts
+    rewound = await repo.rewind("run-1", template, ["research"], NOW)
+    assert "write" not in rewound.steps
+    assert "write#0" not in rewound.attempts
+    assert rewound.steps["research"]
+    assert "research#0" in rewound.attempts
+
+
+async def test_empty_repeat_completes_without_calling_the_operator() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(
+        _research_node(),
+        NodeSpec(
+            node_id="write",
+            operator="write_unit",
+            output_field="write_ref",
+            repeat_over="units",
+            dependencies=["research"],
+        ),
+    )
+    called: list[str] = []
+
+    async def research(ctx: OperatorContext) -> dict:
+        called.append("research")
+        return {}
+
+    async def write(ctx: OperatorContext) -> dict:
+        called.append("write")
+        return {"body": ctx.item}
+
+    operators = {"research_group": research, "write_unit": write}
+    await repo.create_run("run-1", template, {"groups": [], "units": ["u"]}, NOW)
+    opened = await advance_once(repo, template, operators, "worker-a", NOW)
+    assert opened is not None
+    assert "research" in opened.outputs
+    assert called == []
+    written = await advance_once(repo, template, operators, "worker-a", NOW)
+    assert written is not None
+    assert written.status == "succeeded"
+    assert called == ["write"]
+
+
+async def test_repeat_field_must_be_a_list() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+    await repo.create_run("run-1", template, {"groups": "nope"}, NOW)
+    failed = await advance_once(repo, template, {}, "worker-a", NOW)
+    assert failed is not None
+    assert failed.status == "failed"
+    assert "research" in (failed.last_error or "")
+    assert "groups" in (failed.last_error or "")
+
+
+async def test_run_cancelled_signal_is_terminal() -> None:
+    repo = MemoryRepository()
+    template = _repeat_template(_research_node())
+
+    async def research(ctx: OperatorContext) -> dict:
+        raise RunCancelled("停止写作")
+
+    await repo.create_run("run-1", template, {"groups": ["a"]}, NOW)
+    stopped = await advance_once(repo, template, {"research_group": research}, "worker-a", NOW)
+    assert stopped is not None
+    assert stopped.status == "cancelled"
+    assert await advance_once(repo, template, {"research_group": research}, "worker-a", NOW) is None

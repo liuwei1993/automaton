@@ -110,7 +110,7 @@ class MemoryRepository:
         return sum(
             1
             for run in self._runs.values()
-            if run.status not in ("succeeded", "failed")
+            if run.status not in ("succeeded", "failed", "cancelled")
             and (run.template_id, run.template_version) not in pins
         )
 
@@ -187,11 +187,12 @@ class MemoryRepository:
         status: RetryStatus,
         *,
         release: bool = True,
+        attempt_key: str | None = None,
     ) -> RunRecord:
         self._enter_tx()
         try:
             run = self._locked(run_id, version)
-            run.attempts[node_id] = attempt
+            run.attempts[attempt_key or node_id] = attempt
             run.last_error = error
             run.current_node = node_id
             run.version += 1
@@ -203,6 +204,75 @@ class MemoryRepository:
             else:
                 run.status = "running"
                 run.heartbeat_at = datetime.now(timezone.utc)
+            return run.model_copy(deep=True)
+        finally:
+            self._exit_tx()
+
+    async def save_step(
+        self,
+        run_id: str,
+        version: int,
+        node_id: str,
+        output_ref: str,
+        attempt: int,
+        *,
+        attempt_key: str,
+        release: bool = True,
+    ) -> RunRecord:
+        self._enter_tx()
+        try:
+            run = self._locked(run_id, version)
+            refs = list(run.steps.get(node_id, []))
+            refs.append(output_ref)
+            run.steps[node_id] = refs
+            run.attempts[attempt_key] = attempt
+            run.current_node = node_id
+            run.last_error = None
+            run.version += 1
+            if release:
+                run.worker_id = None
+                run.heartbeat_at = None
+                run.status = "pending"
+                run.next_run_at = CONTINUE_AT
+            else:
+                run.status = "running"
+                run.heartbeat_at = datetime.now(timezone.utc)
+            return run.model_copy(deep=True)
+        finally:
+            self._exit_tx()
+
+    async def defer(
+        self,
+        run_id: str,
+        version: int,
+        error: str,
+        next_run_at: datetime,
+    ) -> RunRecord:
+        self._enter_tx()
+        try:
+            run = self._locked(run_id, version)
+            run.status = "pending"
+            run.last_error = error
+            run.worker_id = None
+            run.heartbeat_at = None
+            run.next_run_at = next_run_at
+            run.version += 1
+            return run.model_copy(deep=True)
+        finally:
+            self._exit_tx()
+
+    async def cancel(self, run_id: str) -> RunRecord:
+        self._enter_tx()
+        try:
+            run = self._runs[run_id]
+            if run.status == "cancelled":
+                return run.model_copy(deep=True)
+            if run.status in ("succeeded", "failed"):
+                raise RuntimeError("已结束的 Run 不能取消")
+            run.status = "cancelled"
+            run.worker_id = None
+            run.heartbeat_at = None
+            run.version += 1
             return run.model_copy(deep=True)
         finally:
             self._exit_tx()
@@ -358,6 +428,13 @@ class MemoryRepository:
         return run.heartbeat_at + self.lease < now
 
 
+def _attempt_kept(key: str, kept: set[str]) -> bool:
+    node_id, sep, _index = key.partition("#")
+    if sep:
+        return node_id in kept
+    return key in kept
+
+
 def kept_nodes(
     template: Template,
     outputs: set[str],
@@ -412,7 +489,16 @@ def plan_rewind(
         node_id: ref for node_id, ref in run.outputs.items() if node_id not in kept_set
     }
     outputs = {node_id: ref for node_id, ref in run.outputs.items() if node_id in kept_set}
-    attempts = {node_id: count for node_id, count in run.attempts.items() if node_id in kept_set}
+    attempts = {
+        key: count
+        for key, count in run.attempts.items()
+        if _attempt_kept(key, kept_set)
+    }
+    steps = {
+        node_id: list(refs)
+        for node_id, refs in run.steps.items()
+        if node_id in kept_set
+    }
     ports: dict[str, str] = {}
     for node_id in template.ordered_ids():
         if node_id not in kept_set:
@@ -437,6 +523,7 @@ def plan_rewind(
             "current_node": current,
             "state": state,
             "outputs": outputs,
+            "steps": steps,
             "attempts": attempts,
             "version": run.version + 1,
             "worker_id": None,

@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS kernel_runs (
 
 ALTER TABLE kernel_runs ADD COLUMN IF NOT EXISTS revisions JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE kernel_runs ADD COLUMN IF NOT EXISTS approvals JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE kernel_runs ADD COLUMN IF NOT EXISTS steps JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS kernel_artifacts (
     artifact_id TEXT PRIMARY KEY,

@@ -7,3 +7,19 @@ class HumanInterventionRequired(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+class TerminalFailure(Exception):
+    """立刻失败。不看剩余重试次数。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class RunCancelled(Exception):
+    """立刻取消。不再领取。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message

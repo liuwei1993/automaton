@@ -21,6 +21,25 @@ def test_catalog_rejects_a_second_copy_of_the_same_version() -> None:
         catalog.register(CHAIN, operators={"plan_pubmed_query", "search_pubmed", "draft_section"})
 
 
+def test_catalog_rejects_repeat_on_a_human_node() -> None:
+    catalog = TemplateCatalog()
+    template = Template(
+        template_id="human.repeat",
+        version="1",
+        entry="review",
+        nodes=[
+            NodeSpec(
+                node_id="review",
+                kind="human",
+                output_field="review_ref",
+                repeat_over="groups",
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="不能重复"):
+        catalog.register(template)
+
+
 def test_catalog_rejects_an_empty_port() -> None:
     catalog = TemplateCatalog()
     template = Template(

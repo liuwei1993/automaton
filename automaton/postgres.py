@@ -136,7 +136,7 @@ class PostgresRepository:
         row = await self._fetchrow(
             """
             SELECT count(*) AS n FROM kernel_runs
-            WHERE status NOT IN ('succeeded', 'failed')
+            WHERE status NOT IN ('succeeded', 'failed', 'cancelled')
             AND (template_id, template_version) NOT IN (
                 SELECT * FROM unnest($1::text[], $2::text[])
             )
@@ -268,8 +268,10 @@ class PostgresRepository:
         status: RetryStatus,
         *,
         release: bool = True,
+        attempt_key: str | None = None,
     ) -> RunRecord:
         stored_status = status if release else "running"
+        key = attempt_key or node_id
         row = await self._fetchrow(
             """
             UPDATE kernel_runs
@@ -288,7 +290,7 @@ class PostgresRepository:
             version,
             stored_status,
             node_id,
-            json.dumps({node_id: attempt}),
+            json.dumps({key: attempt}),
             error,
             next_run_at,
             release,
@@ -297,6 +299,101 @@ class PostgresRepository:
         if row is None:
             raise RuntimeError(f"版本冲突: {run_id}")
         return _record(row)
+
+    async def save_step(
+        self,
+        run_id: str,
+        version: int,
+        node_id: str,
+        output_ref: str,
+        attempt: int,
+        *,
+        attempt_key: str,
+        release: bool = True,
+    ) -> RunRecord:
+        stored_status = "pending" if release else "running"
+        row = await self._fetchrow(
+            """
+            UPDATE kernel_runs
+            SET steps = jsonb_set(
+                    steps,
+                    ARRAY[$3::text],
+                    COALESCE(steps -> $3, '[]'::jsonb) || jsonb_build_array(to_jsonb($4::text)),
+                    true
+                ),
+                attempts = attempts || $5::jsonb,
+                current_node = $3,
+                last_error = NULL,
+                version = version + 1,
+                status = $6,
+                worker_id = CASE WHEN $7 THEN NULL ELSE worker_id END,
+                heartbeat_at = CASE WHEN $7 THEN NULL::timestamptz ELSE $9 END,
+                next_run_at = CASE WHEN $7 THEN $8 ELSE next_run_at END
+            WHERE run_id = $1 AND version = $2
+            RETURNING *
+            """,
+            run_id,
+            version,
+            node_id,
+            output_ref,
+            json.dumps({attempt_key: attempt}),
+            stored_status,
+            release,
+            CONTINUE_AT,
+            datetime.now(timezone.utc),
+        )
+        if row is None:
+            raise RuntimeError(f"版本冲突: {run_id}")
+        return _record(row)
+
+    async def defer(
+        self,
+        run_id: str,
+        version: int,
+        error: str,
+        next_run_at: datetime,
+    ) -> RunRecord:
+        row = await self._fetchrow(
+            """
+            UPDATE kernel_runs
+            SET status = 'pending',
+                last_error = $3,
+                worker_id = NULL,
+                heartbeat_at = NULL,
+                next_run_at = $4,
+                version = version + 1
+            WHERE run_id = $1 AND version = $2
+            RETURNING *
+            """,
+            run_id,
+            version,
+            error,
+            next_run_at,
+        )
+        if row is None:
+            raise RuntimeError(f"版本冲突: {run_id}")
+        return _record(row)
+
+    async def cancel(self, run_id: str) -> RunRecord:
+        row = await self._fetchrow(
+            """
+            UPDATE kernel_runs
+            SET status = 'cancelled',
+                worker_id = NULL,
+                heartbeat_at = NULL,
+                version = version + 1
+            WHERE run_id = $1
+              AND status IN ('pending', 'retry_scheduled', 'running', 'waiting_human')
+            RETURNING *
+            """,
+            run_id,
+        )
+        if row is not None:
+            return _record(row)
+        latest = await self.get_run(run_id)
+        if latest.status == "cancelled":
+            return latest
+        raise RuntimeError("已结束的 Run 不能取消")
 
     async def mark_failed(self, run_id: str, version: int, error: str) -> RunRecord:
         row = await self._fetchrow(
@@ -460,7 +557,8 @@ class PostgresRepository:
                 last_error = NULL,
                 next_run_at = $8,
                 revisions = $9::jsonb,
-                attempts = $10::jsonb
+                attempts = $10::jsonb,
+                steps = $11::jsonb
             WHERE run_id = $1 AND version = $2
             RETURNING *
             """,
@@ -474,6 +572,7 @@ class PostgresRepository:
             updated.next_run_at,
             json.dumps([item.model_dump(mode="json") for item in updated.revisions]),
             json.dumps(updated.attempts),
+            json.dumps(updated.steps),
         )
         if row is None:
             raise RuntimeError(f"版本冲突: {run_id}")
@@ -572,6 +671,9 @@ def _record(row: asyncpg.Record) -> RunRecord:
     if isinstance(approvals_raw, str):
         approvals_raw = json.loads(approvals_raw)
     approvals = [Approval.model_validate(item) for item in approvals_raw]
+    steps_raw = row["steps"]
+    if isinstance(steps_raw, str):
+        steps_raw = json.loads(steps_raw)
     return RunRecord(
         run_id=row["run_id"],
         template_id=row["template_id"],
@@ -582,6 +684,7 @@ def _record(row: asyncpg.Record) -> RunRecord:
         version=row["version"],
         worker_id=row["worker_id"],
         outputs=dict(outputs),
+        steps={key: list(value) for key, value in dict(steps_raw).items()},
         attempts={key: int(value) for key, value in dict(attempts).items()},
         revisions=revisions,
         approvals=approvals,

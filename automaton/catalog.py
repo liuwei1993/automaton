@@ -20,6 +20,8 @@ class TemplateCatalog:
             if not node.output_field.strip():
                 raise ValueError(f"{node.node_id} 的端口名为空")
             if node.kind == "human":
+                if node.repeat_over:
+                    raise ValueError(f"{node.node_id} 是人工节点，不能重复")
                 continue
             if not node.operator:
                 raise ValueError(f"{node.node_id} 缺少算子")

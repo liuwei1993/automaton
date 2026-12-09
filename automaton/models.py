@@ -16,6 +16,7 @@ RunStatus = Literal[
     "succeeded",
     "failed",
     "waiting_human",
+    "cancelled",
 ]
 ApprovalOutcome = Literal["allowed", "rejected"]
 
@@ -26,6 +27,10 @@ class RunState(BaseModel):
 
 
 class OperatorContext(BaseModel):
+    node_id: str = ""
+    index: int | None = None
+    item: Any = None
+    previous: list[dict[str, Any]] = Field(default_factory=list)
     input_payload: dict[str, Any] = Field(default_factory=dict)
     ports: dict[str, Any] = Field(default_factory=dict)
 
@@ -52,6 +57,7 @@ class RunRecord(BaseModel):
     version: int
     worker_id: str | None = None
     outputs: dict[str, str] = Field(default_factory=dict)
+    steps: dict[str, list[str]] = Field(default_factory=dict)
     attempts: dict[str, int] = Field(default_factory=dict)
     revisions: list[RewindRevision] = Field(default_factory=list)
     approvals: list[Approval] = Field(default_factory=list)

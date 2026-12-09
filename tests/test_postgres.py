@@ -5,6 +5,7 @@ import pytest
 
 from automaton.models import OperatorContext
 from automaton.postgres import PostgresRepository
+from automaton.template import NodeSpec, Template
 from tests.graphs import CHAIN
 from automaton.worker import advance_once
 from tests.sample import NOW, INPUT
@@ -155,4 +156,69 @@ async def test_postgres_marks_a_finished_run_succeeded() -> None:
         assert await advance_once(repo, CHAIN, {}, "worker-c", NOW) is None
     finally:
         await repo.delete_run("run-done")
+        await repo.close()
+
+
+def _repeat_groups() -> Template:
+    return Template(
+        template_id="repeat.postgres",
+        version="1",
+        entry="research",
+        nodes=[
+            NodeSpec(
+                node_id="research",
+                operator="research_group",
+                output_field="research_ref",
+                repeat_over="groups",
+            )
+        ],
+    )
+
+
+async def test_postgres_repeat_step_resumes_with_another_worker() -> None:
+    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    await repo.connect()
+    await repo.ensure_schema()
+    seen: list[int | None] = []
+
+    async def research(ctx: OperatorContext) -> dict:
+        seen.append(ctx.index)
+        return {"n": ctx.index}
+
+    template = _repeat_groups()
+    try:
+        await repo.delete_run("run-steps")
+        await repo.create_run("run-steps", template, {"groups": ["a", "b", "c"]}, NOW)
+        first = await advance_once(repo, template, {"research_group": research}, "worker-a", NOW)
+        second = await advance_once(repo, template, {"research_group": research}, "worker-a", NOW)
+        assert first is not None and second is not None
+        assert len(second.steps["research"]) == 2
+        third = await advance_once(repo, template, {"research_group": research}, "worker-b", NOW)
+        assert third is not None
+        assert third.status == "succeeded"
+        assert seen == [0, 1, 2]
+    finally:
+        await repo.delete_run("run-steps")
+        await repo.close()
+
+
+async def test_postgres_cancel_is_not_claimed() -> None:
+    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    await repo.connect()
+    await repo.ensure_schema()
+    template = _repeat_groups()
+    try:
+        await repo.delete_run("run-cancel")
+        await repo.create_run("run-cancel", template, {"groups": ["a"]}, NOW)
+        cancelled = await repo.cancel("run-cancel")
+        assert cancelled.status == "cancelled"
+
+        async def research(ctx: OperatorContext) -> dict:
+            raise AssertionError("已取消的 Run 不应再执行")
+
+        assert await advance_once(
+            repo, template, {"research_group": research}, "worker-a", NOW
+        ) is None
+    finally:
+        await repo.delete_run("run-cancel")
         await repo.close()

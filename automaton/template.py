@@ -13,6 +13,8 @@ class NodeSpec(BaseModel):
     kind: NodeKind = "compute"
     output_field: str
     dependencies: list[str] = Field(default_factory=list)
+    repeat_over: str | None = None
+    max_attempts: int | None = 3
 
 
 class Template(BaseModel):

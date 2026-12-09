@@ -9,18 +9,19 @@ import contextlib
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Awaitable, Callable, Literal, Protocol
+from typing import Any, Awaitable, Callable, Literal, Protocol
 
 from automaton.catalog import TemplateCatalog
-from automaton.errors import HumanInterventionRequired
+from automaton.errors import HumanInterventionRequired, RunCancelled, TerminalFailure
 from automaton.models import RunRecord, RunState, OperatorContext
 from automaton.repository import RetryStatus
 from automaton.template import NodeSpec, Template
 
 MAX_ATTEMPTS = 3
 Operator = Callable[[OperatorContext], Awaitable[dict]]
-OutcomeKind = Literal["ok", "hitl", "err"]
+OutcomeKind = Literal["ok", "hitl", "err", "terminal", "cancelled"]
 Clock = Callable[[], datetime]
+Delay = Callable[[int], timedelta]
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,8 @@ class SupportsKernel(Protocol):
         now: datetime,
         pins: set[tuple[str, str]] | None = None,
     ) -> RunRecord | None: ...
+
+    async def get_run(self, run_id: str) -> RunRecord: ...
 
     async def put_artifact(self, payload: dict) -> str: ...
 
@@ -54,6 +57,28 @@ class SupportsKernel(Protocol):
         release: bool,
     ) -> RunRecord: ...
 
+    async def save_step(
+        self,
+        run_id: str,
+        version: int,
+        node_id: str,
+        output_ref: str,
+        attempt: int,
+        *,
+        attempt_key: str,
+        release: bool,
+    ) -> RunRecord: ...
+
+    async def defer(
+        self,
+        run_id: str,
+        version: int,
+        error: str,
+        next_run_at: datetime,
+    ) -> RunRecord: ...
+
+    async def cancel(self, run_id: str) -> RunRecord: ...
+
     async def schedule_retry(
         self,
         run_id: str,
@@ -65,6 +90,7 @@ class SupportsKernel(Protocol):
         status: RetryStatus,
         *,
         release: bool = True,
+        attempt_key: str | None = None,
     ) -> RunRecord: ...
 
     async def heartbeat(
@@ -89,12 +115,51 @@ class SupportsKernel(Protocol):
 
 
 @dataclass
+class _RepeatCall:
+    index: int
+    item: Any
+    previous: list[dict]
+    size: int
+
+
+@dataclass
 class _Outcome:
     kind: OutcomeKind
     node: NodeSpec
     payload: dict | None
     attempt: int
     error: BaseException | None
+    attempt_key: str = ""
+    previous: list[dict] | None = None
+    finish_repeat: bool = False
+    empty_repeat: bool = False
+    step_already_saved: bool = False
+
+
+def _default_retry_delay(attempt: int) -> timedelta:
+    return timedelta(seconds=attempt)
+
+
+def _attempt_limit(node: NodeSpec, call_max: int) -> int | None:
+    """节点显式写出的次数优先。没写时用这次调用的 max_attempts。None 表示不限。"""
+    if "max_attempts" in node.model_fields_set:
+        return node.max_attempts
+    return call_max
+
+
+def _exhausted(node: NodeSpec, attempt: int, call_max: int) -> bool:
+    limit = _attempt_limit(node, call_max)
+    if limit is None:
+        return False
+    return attempt >= limit
+
+
+def _repeat_list(node: NodeSpec, payload: dict[str, Any]) -> list:
+    field = node.repeat_over or ""
+    value = payload.get(field) if field in payload else None
+    if not isinstance(value, list):
+        raise ValueError(f"{node.node_id} 的重复字段 {field} 缺失或不是列表")
+    return list(value)
 
 
 def _cursor(template: Template, completed: set[str], node_id: str) -> tuple[str, bool]:
@@ -121,6 +186,18 @@ def _with_port(state: RunState, field: str, ref: str) -> RunState:
     return state.model_copy(update={"ports": ports})
 
 
+async def _apply(repo: SupportsKernel, run_id: str, awaitable: Awaitable[RunRecord]) -> RunRecord:
+    try:
+        record = await awaitable
+    except RuntimeError as exc:
+        if "版本冲突" not in str(exc):
+            raise
+        record = await repo.get_run(run_id)
+        if record.status != "cancelled":
+            raise
+    return record
+
+
 async def advance_once(
     repo: SupportsKernel,
     source: Template | TemplateCatalog,
@@ -131,11 +208,13 @@ async def advance_once(
     *,
     max_attempts: int = MAX_ATTEMPTS,
     heartbeat_interval: float = 10,
+    retry_delay: Delay | None = None,
 ) -> RunRecord | None:
-    """领取并推进当前就绪集。clock 决定失败后的重试时刻，默认是当前时间。"""
+    """领取并推进当前就绪集。重复节点一次只提交下一项。"""
     if repo.in_transaction:
         raise RuntimeError("领取前不应处于仓库事务中")
     schedule = clock or (lambda: datetime.now(timezone.utc))
+    delay = retry_delay or _default_retry_delay
     catalog = _catalog_of(source)
     claimed = await repo.claim_next(worker_id, now, catalog.pins())
     if claimed is None:
@@ -156,20 +235,89 @@ async def advance_once(
             claimed.version,
             "依赖未满足，没有可运行节点",
         )
+    repeat_calls: dict[str, _RepeatCall] = {}
+    to_run: list[NodeSpec] = []
+    synthetics: list[_Outcome] = []
+    for node in ready:
+        if not node.repeat_over:
+            to_run.append(node)
+            continue
+        try:
+            items = _repeat_list(node, claimed.state.input_payload)
+        except ValueError as exc:
+            return await _apply(
+                repo,
+                claimed.run_id,
+                repo.mark_failed(claimed.run_id, claimed.version, str(exc)),
+            )
+        done_refs = list(claimed.steps.get(node.node_id, []))
+        if not items:
+            synthetics.append(
+                _Outcome(
+                    "ok",
+                    node,
+                    {"items": []},
+                    0,
+                    None,
+                    attempt_key=node.node_id,
+                    finish_repeat=True,
+                    empty_repeat=True,
+                )
+            )
+            continue
+        if len(done_refs) >= len(items):
+            previous = [await repo.get_artifact(ref) for ref in done_refs]
+            synthetics.append(
+                _Outcome(
+                    "ok",
+                    node,
+                    None,
+                    claimed.attempts.get(f"{node.node_id}#{len(items) - 1}", 0),
+                    None,
+                    attempt_key=node.node_id,
+                    previous=previous,
+                    finish_repeat=True,
+                    step_already_saved=True,
+                )
+            )
+            continue
+        index = len(done_refs)
+        previous = [await repo.get_artifact(ref) for ref in done_refs]
+        repeat_calls[node.node_id] = _RepeatCall(index, items[index], previous, len(items))
+        to_run.append(node)
+
     missing = [
         node.operator
-        for node in ready
+        for node in to_run
         if node.kind == "compute" and node.operator not in operators
     ]
     if missing:
-        return await repo.mark_failed(
+        return await _apply(
+            repo,
             claimed.run_id,
-            claimed.version,
-            f"缺少算子 {missing[0]}",
+            repo.defer(
+                claimed.run_id,
+                claimed.version,
+                f"缺少算子 {missing[0]}",
+                schedule() + delay(1),
+            ),
         )
 
     async def run_one(node: NodeSpec) -> _Outcome:
-        attempt = claimed.attempts.get(node.node_id, 0) + 1
+        call = repeat_calls.get(node.node_id)
+        if call is None:
+            attempt_key = node.node_id
+            index = None
+            item = None
+            previous: list[dict] = []
+            finish = False
+        else:
+            index = call.index
+            item = call.item
+            previous = call.previous
+            attempt_key = f"{node.node_id}#{index}"
+            finish = index + 1 == call.size
+        attempt = claimed.attempts.get(attempt_key, 0) + 1
         if node.kind == "human":
             return _Outcome(
                 "hitl",
@@ -177,6 +325,7 @@ async def advance_once(
                 None,
                 attempt,
                 HumanInterventionRequired("等待确认"),
+                attempt_key=attempt_key,
             )
         try:
             visible = template.upstream_output_fields(node.node_id)
@@ -186,89 +335,230 @@ async def advance_once(
                     continue
                 loaded[field] = await repo.get_artifact(ref)
             payload = await operators[node.operator](
-                OperatorContext(input_payload=claimed.state.input_payload, ports=loaded)
-            )
-        except HumanInterventionRequired as exc:
-            return _Outcome("hitl", node, None, attempt, exc)
-        except Exception as exc:
-            return _Outcome("err", node, None, attempt, exc)
-        return _Outcome("ok", node, payload, attempt, None)
-
-    async def hold_lease() -> None:
-        while True:
-            await asyncio.sleep(heartbeat_interval)
-            try:
-                await repo.heartbeat(
-                    claimed.run_id,
-                    claimed.version,
-                    worker_id,
-                    datetime.now(timezone.utc),
+                OperatorContext(
+                    node_id=node.node_id,
+                    index=index,
+                    item=item,
+                    previous=previous,
+                    input_payload=claimed.state.input_payload,
+                    ports=loaded,
                 )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("续约失败 %s", claimed.run_id)
+            )
+        except RunCancelled as exc:
+            return _Outcome("cancelled", node, None, attempt, exc, attempt_key=attempt_key)
+        except TerminalFailure as exc:
+            return _Outcome("terminal", node, None, attempt, exc, attempt_key=attempt_key)
+        except HumanInterventionRequired as exc:
+            return _Outcome("hitl", node, None, attempt, exc, attempt_key=attempt_key)
+        except Exception as exc:
+            return _Outcome("err", node, None, attempt, exc, attempt_key=attempt_key)
+        return _Outcome(
+            "ok",
+            node,
+            payload,
+            attempt,
+            None,
+            attempt_key=attempt_key,
+            previous=previous,
+            finish_repeat=finish,
+        )
 
-    pulse = asyncio.create_task(hold_lease())
-    try:
-        results = list(await asyncio.gather(*(run_one(node) for node in ready)))
-    finally:
-        pulse.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await pulse
+    results = list(synthetics)
+    if to_run:
+        async def hold_lease() -> None:
+            while True:
+                await asyncio.sleep(heartbeat_interval)
+                try:
+                    await repo.heartbeat(
+                        claimed.run_id,
+                        claimed.version,
+                        worker_id,
+                        datetime.now(timezone.utc),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("续约失败 %s", claimed.run_id)
+
+        pulse = asyncio.create_task(hold_lease())
+        try:
+            results.extend(await asyncio.gather(*(run_one(node) for node in to_run)))
+        finally:
+            pulse.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pulse
     order = {node_id: index for index, node_id in enumerate(order_ids)}
     results.sort(key=lambda item: order[item.node.node_id])
+    if any(item.kind == "cancelled" for item in results):
+        return await repo.cancel(claimed.run_id)
+    terminals = [item for item in results if item.kind == "terminal"]
+    if terminals:
+        assert terminals[0].error is not None
+        return await _apply(
+            repo,
+            claimed.run_id,
+            repo.mark_failed(claimed.run_id, claimed.version, str(terminals[0].error)),
+        )
     successes = [item for item in results if item.kind == "ok"]
     hitl = next((item for item in results if item.kind == "hitl"), None)
     errors = [item for item in results if item.kind == "err"]
-    errors.sort(key=lambda item: item.attempt >= max_attempts)
+    errors.sort(key=lambda item: _exhausted(item.node, item.attempt, max_attempts))
 
     version = claimed.version
     state = claimed.state
     record = claimed
+
+    async def _store(awaitable: Awaitable[RunRecord]) -> RunRecord | None:
+        stored = await _apply(repo, claimed.run_id, awaitable)
+        if stored.status == "cancelled":
+            return stored
+        return stored
+
     for index, item in enumerate(successes):
         if repo.in_transaction:
             raise RuntimeError("落盘前算子事务必须已经结束")
+        release = index == len(successes) - 1 and hitl is None and not errors
+        if item.finish_repeat and item.empty_repeat:
+            ref = await repo.put_artifact({"items": []})
+            state = _with_port(state, item.node.output_field, ref)
+            completed.add(item.node.node_id)
+            current_node, finished = _cursor(template, completed, item.node.node_id)
+            stored = await _store(
+                repo.complete_node(
+                    run_id=claimed.run_id,
+                    version=version,
+                    node_id=item.node.node_id,
+                    output_ref=ref,
+                    state=state,
+                    attempt=item.attempt,
+                    now=now,
+                    current_node=current_node,
+                    finished=finished,
+                    release=release,
+                )
+            )
+            if stored is None or stored.status == "cancelled":
+                return stored
+            version = stored.version
+            record = stored
+            continue
+        if item.finish_repeat and item.step_already_saved:
+            ref = await repo.put_artifact({"items": list(item.previous or [])})
+            state = _with_port(state, item.node.output_field, ref)
+            completed.add(item.node.node_id)
+            current_node, finished = _cursor(template, completed, item.node.node_id)
+            stored = await _store(
+                repo.complete_node(
+                    run_id=claimed.run_id,
+                    version=version,
+                    node_id=item.node.node_id,
+                    output_ref=ref,
+                    state=state,
+                    attempt=item.attempt,
+                    now=now,
+                    current_node=current_node,
+                    finished=finished,
+                    release=release,
+                )
+            )
+            if stored is None or stored.status == "cancelled":
+                return stored
+            version = stored.version
+            record = stored
+            continue
+        if item.node.repeat_over:
+            assert item.payload is not None
+            step_ref = await repo.put_artifact(item.payload)
+            stored = await _store(
+                repo.save_step(
+                    claimed.run_id,
+                    version,
+                    item.node.node_id,
+                    step_ref,
+                    item.attempt,
+                    attempt_key=item.attempt_key,
+                    release=release and not item.finish_repeat,
+                )
+            )
+            if stored is None or stored.status == "cancelled":
+                return stored
+            version = stored.version
+            record = stored
+            if not item.finish_repeat:
+                continue
+            ref = await repo.put_artifact({"items": [*(item.previous or []), item.payload]})
+            state = _with_port(state, item.node.output_field, ref)
+            completed.add(item.node.node_id)
+            current_node, finished = _cursor(template, completed, item.node.node_id)
+            stored = await _store(
+                repo.complete_node(
+                    run_id=claimed.run_id,
+                    version=version,
+                    node_id=item.node.node_id,
+                    output_ref=ref,
+                    state=state,
+                    attempt=item.attempt,
+                    now=now,
+                    current_node=current_node,
+                    finished=finished,
+                    release=release,
+                )
+            )
+            if stored is None or stored.status == "cancelled":
+                return stored
+            version = stored.version
+            record = stored
+            continue
         assert item.payload is not None
         ref = await repo.put_artifact(item.payload)
         state = _with_port(state, item.node.output_field, ref)
         completed.add(item.node.node_id)
         current_node, finished = _cursor(template, completed, item.node.node_id)
-        release = index == len(successes) - 1 and hitl is None and not errors
-        record = await repo.complete_node(
-            run_id=claimed.run_id,
-            version=version,
-            node_id=item.node.node_id,
-            output_ref=ref,
-            state=state,
-            attempt=item.attempt,
-            now=now,
-            current_node=current_node,
-            finished=finished,
-            release=release,
+        stored = await _store(
+            repo.complete_node(
+                run_id=claimed.run_id,
+                version=version,
+                node_id=item.node.node_id,
+                output_ref=ref,
+                state=state,
+                attempt=item.attempt,
+                now=now,
+                current_node=current_node,
+                finished=finished,
+                release=release,
+            )
         )
-        version = record.version
+        if stored is None or stored.status == "cancelled":
+            return stored
+        version = stored.version
+        record = stored
 
-    terminal = any(item.attempt >= max_attempts for item in errors)
+    exhausted = any(_exhausted(item.node, item.attempt, max_attempts) for item in errors)
     if errors:
         for index, item in enumerate(errors):
             assert item.error is not None
             status: RetryStatus = (
-                "failed" if item.attempt >= max_attempts else "retry_scheduled"
+                "failed" if _exhausted(item.node, item.attempt, max_attempts) else "retry_scheduled"
             )
-            release = index == len(errors) - 1 and (terminal or hitl is None)
-            record = await repo.schedule_retry(
-                run_id=claimed.run_id,
-                version=version,
-                node_id=item.node.node_id,
-                error=str(item.error),
-                next_run_at=schedule() + timedelta(seconds=item.attempt),
-                attempt=item.attempt,
-                status=status,
-                release=release,
+            release = index == len(errors) - 1 and (exhausted or hitl is None)
+            stored = await _store(
+                repo.schedule_retry(
+                    run_id=claimed.run_id,
+                    version=version,
+                    node_id=item.node.node_id,
+                    error=str(item.error),
+                    next_run_at=schedule() + delay(item.attempt),
+                    attempt=item.attempt,
+                    status=status,
+                    release=release,
+                    attempt_key=item.attempt_key or item.node.node_id,
+                )
             )
-            version = record.version
-        if terminal or hitl is None:
+            if stored is None or stored.status == "cancelled":
+                return stored
+            version = stored.version
+            record = stored
+        if exhausted or hitl is None:
             return record
     if hitl is not None:
         assert hitl.error is not None
