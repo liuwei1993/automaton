@@ -177,7 +177,7 @@ def _repeat_groups() -> Template:
 
 
 async def test_postgres_repeat_step_resumes_with_another_worker() -> None:
-    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
     await repo.connect()
     await repo.ensure_schema()
     seen: list[int | None] = []
@@ -204,7 +204,7 @@ async def test_postgres_repeat_step_resumes_with_another_worker() -> None:
 
 
 async def test_postgres_cancel_is_not_claimed() -> None:
-    repo = PostgresRepository(os.environ["BOOK_INPUT_DATABASE_URL"])
+    repo = PostgresRepository(os.environ["AUTOMATON_DATABASE_URL"])
     await repo.connect()
     await repo.ensure_schema()
     template = _repeat_groups()
